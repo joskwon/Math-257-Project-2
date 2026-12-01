@@ -1,4 +1,4 @@
-# MATH261A-project-template
+# MATH257 Project 2
 Example project repository for MATH 261A.
 
 ## Data 
