@@ -15,6 +15,7 @@ bibliography: references.bib
 #| warning: false
 #| message: false
 
+set.seed(123)
 library(tidyverse)
 library(palmerpenguins)
 ```
@@ -23,7 +24,32 @@ library(palmerpenguins)
 
 # Data
 
+Data from Fred Database
+
+Stationarity applied to dataset to remove time trends
+
+Different measurement units, so standardized into units of standard deviations 
+
+Missing values can affect PCA, so impute using EM
+
+some eocnomic time series data started latee. these led to extremem missing values and the variables were removed 
+
+
+
 # Methods
+
+First run PCA on dataset (will used fixed pca to make forecasts)
+
+Observe scree to find number of factors to use
+
+Observe loadings and score
+
+Perform forecast
+
+Recursive out-of-sample test
+
+LAst 2 quarters as visualization
+
 
 # Results
 
