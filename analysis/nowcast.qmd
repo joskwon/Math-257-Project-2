@@ -1,5 +1,5 @@
 ---
-title: "data cleaning"
+title: "nowcast"
 format: pdf
 editor: visual
 ---
@@ -210,13 +210,10 @@ FRED_MD_cleaned <- FRED_MD_cleaned %>%
 FRED_MD_PCA <- FRED_MD_cleaned %>%
   filter(sasdate <= as.Date("2025-09-01")) %>%
   drop_na()
-
-# For nowcast
-FRED_MD_nowcast <- FRED_MD_cleaned
 ```
 
 
-## PCA - Current
+## Exploratory PCA
 
 ```{r}
 # Standardize FRED-MD variables
@@ -401,7 +398,6 @@ for (i in 1:9) {
 ```
 
 
-
 ## Scores
 
 ```{r}
@@ -433,30 +429,6 @@ ggplot(scores_9, aes(
 ```
 
 
-
-```{r}
-scores_plot <- scores_9 %>%
-  pivot_longer(
-    cols = starts_with("PC"),
-    names_to = "Component",
-    values_to = "Score"
-  )
-
-ggplot(
-  scores_plot %>%
-    filter(Component %in% c("PC1", "PC2", "PC3")),
-  aes(x = sasdate, y = Score)
-) +
-  geom_line(color = "steelblue") +
-  geom_hline(yintercept = 0, linetype = "dashed") +
-  facet_wrap(~ Component, scales = "free_y", ncol = 1) +
-  labs(
-    title = "Principal Component Scores Over Time",
-    x = "Date",
-    y = "Component Score"
-  ) +
-  theme_minimal()
-```
 
 
 ```{r}
@@ -501,7 +473,7 @@ scores_plot_3
 ```
 
 
-## DFM
+## Factor-Augmented Regression
 
 ```{r}
 factors_df <- scores_9 %>%
@@ -534,19 +506,6 @@ ggplot(factors_long,
 ```
 
 
-```{r}
-ggplot(FRED_QD_transformed,
-       aes(x = sasdate, y = GDPC1)) +
-  geom_line(color = "steelblue") +
-  geom_hline(yintercept = 0, linetype = "dashed") +
-  theme_minimal() +
-  labs(
-    title = "Quarterly Real GDP Growth",
-    x = "Date",
-    y = "Quarterly Growth (%)"
-  )
-```
-
 
 ```{r}
 factors_quarterly <- factors_df %>%
@@ -576,19 +535,6 @@ DFM_dataset <- factors_quarterly %>%
 ```
 
 
-```{r}
-ggplot(DFM_dataset,
-       aes(x = qdate, y = GDP_growth)) +
-  geom_line(color = "steelblue") +
-  geom_hline(yintercept = 0, linetype = "dashed") +
-  theme_minimal() +
-  labs(
-    title = "Quarterly US Real GDP Growth",
-    x = "Date",
-    y = "GDP Growth (%)"
-  )
-```
-
 
 
 ```{r}
@@ -611,16 +557,29 @@ DFM_dataset %>%
 ```
 
 
-## Static Factor-Based REgression
+## Static Factor-Based Regression models
 
 
 ```{r}
+# Full data PCA Factor-augmented regression
 model_factor <- lm(
   GDP_growth ~ PC1 + PC2 + PC3 + PC4 + PC5 +
     PC6 + PC7 + PC8 + PC9,
   data = DFM_dataset
 )
 ```
+
+```{r}
+# Fixed PCA with lagged factors
+model_factor_lag <- lm(
+  GDP_growth ~ GDP_lag1 +
+    PC1 + PC2 + PC3 + PC4 + PC5 +
+    PC6 + PC7 + PC8 + PC9,
+  data = DFM_dataset
+)
+```
+
+
 
 ```{r}
 # naive model
@@ -637,13 +596,14 @@ DFM_dataset <- DFM_dataset %>%
     GDP_lag1 = lag(GDP_growth, 1)
   )
 
+# Autoregressive model
 model_AR1 <- lm(
   GDP_growth ~ GDP_lag1,
   data = DFM_dataset
 )
 ```
 
-## 80% training forecasting (PCA on full dataset for data exploration)
+## Exploratory PCA 
 
 ```{r}
 # Ensure chronological ordering
@@ -754,7 +714,8 @@ forecast_results %>%
   )
 ```
 
-## Fixed PCA from 2010 - Prevent look-ahead bias
+
+## Model 2 - Fixed PCA
 
 ```{r}
 # Define number of factors
@@ -822,10 +783,8 @@ X_all_scaled <- scale(
 )
 
 # Project observations onto fixed PCA loadings
-fixed_scores <- predict(
-  pca_fixed,
-  newdata = X_all_scaled
-)[, 1:n_factors, drop = FALSE]
+fixed_scores <- X_all_scaled %*%
+  pca_fixed$rotation[, 1:n_factors, drop = FALSE]
 
 # Create monthly factor dataset
 factors_monthly_fixed <- bind_cols(
@@ -863,6 +822,17 @@ DFM_fixed <- DFM_dataset %>%
   inner_join(
     factors_quarterly_fixed,
     by = "qdate"
+  )
+
+# Add lagged PCA factors
+DFM_fixed <- DFM_fixed %>%
+  arrange(qdate) %>%
+  mutate(
+    across(
+      starts_with("PC"),
+      list(lag1 = ~ lag(.x)),
+      .names = "{.col}_{.fn}"
+    )
   )
 
 # Define forecasting period
@@ -942,7 +912,7 @@ forecast_plot_data <- forecast_results_fixed %>%
     values_to = "GDP_growth"
   )
 
-ggplot(
+forecast_graph <- ggplot(
   forecast_plot_data,
   aes(x = qdate, y = GDP_growth, colour = Series)
 ) +
@@ -967,9 +937,11 @@ ggplot(
     legend.position = "bottom",
     plot.title = element_text(face = "bold")
   )
+
+forecast_graph
 ```
 
-## Recursive PCA
+## Model 3 - Recursive PCA
 
 ```{r}
 # Monthly macroeconomic indicators
@@ -1206,5 +1178,457 @@ forecast_results_recursive %>%
     legend.position = "bottom",
     plot.title = element_text(face = "bold")
   )
+```
+
+## Fixed PCA and Recursive were end-of-quarter estiamtes. This is now progressive nowcasting
+
+```{r}
+# Create progressive quarterly factor averages
+factors_progressive_fixed <- factors_monthly_fixed %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter")
+  ) %>%
+  arrange(sasdate) %>%
+  group_by(qdate) %>%
+  mutate(
+    month_in_quarter = row_number(),
+    across(
+      starts_with("PC"),
+      ~ cummean(.x),
+      .names = "{.col}_nowcast"
+    )
+  ) %>%
+  ungroup()
+```
+
+```{r}
+gdp_quarterly <- DFM_dataset %>%
+  select(qdate, GDP_growth) %>%
+  distinct() %>%
+  arrange(qdate)
+```
+
+```{r}
+# Number of factors
+n_factors <- 9
+
+# Forecasting period
+forecast_quarters <- gdp_quarterly %>%
+  filter(qdate >= as.Date("2011-01-01")) %>%
+  pull(qdate) %>%
+  unique()
+
+# Progressive nowcasting
+nowcast_results_fixed <- map_dfr(
+  1:3,
+  function(current_month) {
+
+    # Select observations for the current monthly stage
+    stage_data <- factors_progressive_fixed %>%
+      filter(month_in_quarter == current_month) %>%
+      left_join(
+        gdp_quarterly,
+        by = "qdate"
+      ) %>%
+      arrange(qdate) %>%
+      mutate(
+        GDP_lag1 = lag(GDP_growth)
+      )
+
+    # Factor names
+    factor_names <- paste0(
+      "PC", 1:n_factors, "_nowcast"
+    )
+
+    # Forecast each quarter
+    map_dfr(
+      forecast_quarters,
+      function(forecast_date) {
+
+        # Historical estimation observations
+        estimation_data <- stage_data %>%
+          filter(qdate < forecast_date) %>%
+          drop_na()
+
+        # Current nowcast observation
+        current_test <- stage_data %>%
+          filter(qdate == forecast_date)
+
+        # Check sufficient observations
+        if (
+          nrow(estimation_data) <= n_factors + 1 ||
+          nrow(current_test) != 1
+        ) {
+          return(tibble())
+        }
+
+        # AR(1) benchmark
+        model_AR1 <- lm(
+          GDP_growth ~ GDP_lag1,
+          data = estimation_data
+        )
+
+        # Fixed PCA factor model
+        factor_formula <- reformulate(
+          factor_names,
+          response = "GDP_growth"
+        )
+
+        model_PCA <- lm(
+          factor_formula,
+          data = estimation_data
+        )
+
+        # AR(1) + PCA model
+        combined_formula <- reformulate(
+          c("GDP_lag1", factor_names),
+          response = "GDP_growth"
+        )
+
+        model_combined <- lm(
+          combined_formula,
+          data = estimation_data
+        )
+
+        # Generate nowcasts
+        tibble(
+          qdate = forecast_date,
+          Month = current_month,
+          Actual = current_test$GDP_growth,
+          AR1 = predict(model_AR1, current_test),
+          Fixed_PCA = predict(model_PCA, current_test),
+          AR1_PCA = predict(model_combined, current_test)
+        )
+      }
+    )
+  }
+)
+
+#head(nowcast_results_fixed)
+```
+
+```{r}
+nowcast_accuracy_fixed <- nowcast_results_fixed %>%
+  pivot_longer(
+    cols = c(AR1, Fixed_PCA, AR1_PCA),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Month, Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(Month, RMSE)
+
+print(nowcast_accuracy_fixed)
+```
+
+```{r}
+nowcast_plot_data <- nowcast_results_fixed %>%
+  select(qdate, Month, Actual, AR1, Fixed_PCA) %>%
+  pivot_longer(
+    cols = c(Actual, AR1, Fixed_PCA),
+    names_to = "Model",
+    values_to = "GDP_growth"
+  )
+
+ggplot(
+  nowcast_plot_data,
+  aes(
+    x = qdate,
+    y = GDP_growth,
+    colour = Model
+  )
+) +
+  geom_line(linewidth = 0.6) +
+  facet_wrap(
+    ~Month,
+    ncol = 1,
+    labeller = labeller(
+      Month = c(
+        "1" = "First month nowcast",
+        "2" = "Second month nowcast",
+        "3" = "Third month nowcast"
+      )
+    )
+  ) +
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "AR1" = "firebrick",
+      "Fixed_PCA" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Progressive GDP Nowcasting",
+    subtitle = "Comparing PCA factor regression with AR(1)",
+    x = "Quarter",
+    y = "GDP Growth (%)",
+    colour = "Model"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Recursive Progressive nowcasting
+
+```{r}
+# Function to estimate recursive PCA at a monthly forecast origin
+
+recursive_nowcast_pca <- function(
+    forecast_date,
+    current_month,
+    data,
+    n_factors = 9
+) {
+
+  # Identify the monthly observation available
+  # at the current nowcast stage
+
+  current_month_data <- data %>%
+    filter(
+      floor_date(sasdate, "quarter") == forecast_date
+    ) %>%
+    arrange(sasdate)
+
+  if (nrow(current_month_data) < current_month) {
+    return(tibble())
+  }
+
+  cutoff_date <- current_month_data$sasdate[current_month]
+
+  # Use monthly observations available up to cutoff
+  X_available <- data %>%
+    filter(sasdate <= cutoff_date) %>%
+    arrange(sasdate)
+
+  X_matrix <- X_available %>%
+    select(-sasdate) %>%
+    as.matrix()
+
+  # Remove invalid variables
+  variable_sds <- apply(X_matrix, 2, sd)
+
+  valid_variables <- is.finite(variable_sds) &
+    variable_sds > 0
+
+  X_matrix <- X_matrix[
+    ,
+    valid_variables,
+    drop = FALSE
+  ]
+
+  # Standardise using expanding sample
+  X_scaled <- scale(
+    X_matrix,
+    center = TRUE,
+    scale = TRUE
+  )
+
+  # Re-estimate PCA
+  pca_current <- prcomp(
+    X_scaled,
+    center = FALSE,
+    scale. = FALSE
+  )
+
+  # Extract factors
+  scores <- pca_current$x[
+    ,
+    1:n_factors,
+    drop = FALSE
+  ]
+
+  # Create monthly factor dataset
+  factors_monthly <- bind_cols(
+    X_available %>% select(sasdate),
+    as.data.frame(scores)
+  )
+
+  names(factors_monthly)[-1] <- paste0(
+    "PC", 1:n_factors
+  )
+
+  # Calculate progressive quarterly averages
+  factors_progressive <- factors_monthly %>%
+    mutate(
+      qdate = floor_date(sasdate, "quarter")
+    ) %>%
+    arrange(sasdate) %>%
+    group_by(qdate) %>%
+    mutate(
+      month_in_quarter = row_number(),
+      across(
+        starts_with("PC"),
+        ~ cummean(.x),
+        .names = "{.col}_nowcast"
+      )
+    ) %>%
+    ungroup() %>%
+    filter(month_in_quarter == current_month)
+
+  return(factors_progressive)
+}
+```
+
+```{r}
+nowcast_results_recursive <- map_dfr(
+  forecast_quarters,
+  function(forecast_date) {
+
+    map_dfr(
+      1:3,
+      function(current_month) {
+
+        # Re-estimate PCA using current information
+        factors_current <- recursive_nowcast_pca(
+          forecast_date = forecast_date,
+          current_month = current_month,
+          data = X_monthly,
+          n_factors = n_factors
+        )
+
+        if (nrow(factors_current) == 0) {
+          return(tibble())
+        }
+
+        # Combine factors and GDP
+        stage_data <- factors_current %>%
+          left_join(
+            gdp_quarterly,
+            by = "qdate"
+          ) %>%
+          arrange(qdate) %>%
+          mutate(
+            GDP_lag1 = lag(GDP_growth)
+          )
+
+        factor_names <- paste0(
+          "PC", 1:n_factors, "_nowcast"
+        )
+
+        # Historical observations only
+        estimation_data <- stage_data %>%
+          filter(qdate < forecast_date) %>%
+          drop_na()
+
+        # Current observation
+        current_test <- stage_data %>%
+          filter(qdate == forecast_date)
+
+        if (
+          nrow(estimation_data) <= n_factors + 1 ||
+          nrow(current_test) != 1
+        ) {
+          return(tibble())
+        }
+
+        # AR(1)
+        model_AR1 <- lm(
+          GDP_growth ~ GDP_lag1,
+          data = estimation_data
+        )
+
+        # Recursive PCA factor model
+        factor_formula <- reformulate(
+          factor_names,
+          response = "GDP_growth"
+        )
+
+        model_PCA <- lm(
+          factor_formula,
+          data = estimation_data
+        )
+
+        # Combined model
+        combined_formula <- reformulate(
+          c("GDP_lag1", factor_names),
+          response = "GDP_growth"
+        )
+
+        model_combined <- lm(
+          combined_formula,
+          data = estimation_data
+        )
+
+        # Predictions
+        tibble(
+          qdate = forecast_date,
+          Month = current_month,
+          Actual = current_test$GDP_growth,
+          AR1 = predict(model_AR1, current_test),
+          Recursive_PCA = predict(model_PCA, current_test),
+          AR1_PCA = predict(model_combined, current_test)
+        )
+      }
+    )
+  }
+)
+
+```
+
+```{r}
+nowcast_accuracy_recursive <- nowcast_results_recursive %>%
+  pivot_longer(
+    cols = c(AR1, Recursive_PCA, AR1_PCA),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Month, Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(Month, RMSE)
+```
+
+```{r}
+comparison_nowcast <- bind_rows(
+  nowcast_accuracy_fixed %>%
+    mutate(PCA_Type = "Fixed PCA"),
+
+  nowcast_accuracy_recursive %>%
+    mutate(PCA_Type = "Recursive PCA")
+) %>%
+  arrange(Month, Model, PCA_Type)
+
+print(comparison_nowcast)
+```
+
+```{r}
+# RMSE Comparison
+ggplot(
+  comparison_nowcast %>%
+    filter(Model %in% c(
+      "Fixed_PCA",
+      "Recursive_PCA"
+    )),
+  aes(
+    x = Month,
+    y = RMSE,
+    colour = PCA_Type,
+    group = PCA_Type
+  )
+) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2) +
+  scale_x_continuous(
+    breaks = 1:3,
+    labels = c("Month 1", "Month 2", "Month 3")
+  ) +
+  labs(
+    title = "Progressive GDP Nowcasting Accuracy",
+    subtitle = "Fixed versus recursive PCA",
+    x = "Monthly information available",
+    y = "RMSE",
+    colour = "PCA specification"
+  ) +
+  theme_minimal()
 ```
 

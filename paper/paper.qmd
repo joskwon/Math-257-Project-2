@@ -1,11 +1,10 @@
 ---
 title: "Multivariate Applications to Improve GDP Forecasting over Univaraite Models"
-subtitle: "Evaluating GDP Forecasting methods"
+subtitle: "Evaluating GDP Forecasting Methods Through the Use of Factors Extracted From Principal Components Analysis"
 author: "Joshua Kwon"
 thanks: "Project repository available at: [https://github.com/joskwon/Math-257-Project-2](https://github.com/joskwon/Math-257-Project-2)."
 date: today
 date-format: long
-abstract: "Out-of-Sample GDP Forecasting"
 format: pdf
 bibliography: references.bib
 execute:
@@ -1031,44 +1030,6 @@ In terms of RMSE, the fixed PCA model produces a substantial improvement over bo
 These results suggest that the principal components capture additional predictive information about future GDP growth that is not fully reflected in its own historical values. Furthermore, the fact that the fixed PCA model outperforms the AR(1) benchmark indicates that incorporating broader macroeconomic information can improve forecasting performance relative to relying exclusively on previous-quarter GDP growth.
 
 Overall, the results provide initial evidence that dimensionality reduction through PCA can improve GDP growth forecasting accuracy. However, whether allowing the factor structure to evolve over time provides further improvements remains to be examined using the recursive PCA specification.
-
-```{r}
-forecast_plot_data <- forecast_results_fixed %>%
-  select(qdate, Actual, Naive, AR1, PCA_Factor) %>%
-  pivot_longer(
-    cols = c(Actual, Naive, AR1, PCA_Factor),
-    names_to = "Series",
-    values_to = "GDP_growth"
-  )
-
-forecast_graph <- ggplot(
-  forecast_plot_data,
-  aes(x = qdate, y = GDP_growth, colour = Series)
-) +
-  geom_line(linewidth = 0.7) +
-  scale_colour_manual(
-    values = c(
-      "Actual" = "black",
-      "Naive" = "grey60",
-      "AR1" = "firebrick",
-      "PCA_Factor" = "steelblue"
-    )
-  ) +
-  labs(
-    title = "Fixed PCA: Actual vs Predicted GDP Growth",
-    subtitle = "Expanding-window out-of-sample forecasts",
-    x = "Quarter",
-    y = "GDP Growth (%)",
-    colour = "Series"
-  ) +
-  theme_minimal() +
-  theme(
-    legend.position = "bottom",
-    plot.title = element_text(face = "bold")
-  )
-
-forecast_graph
-```
 
 
 ```{r}

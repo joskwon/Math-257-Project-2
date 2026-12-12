@@ -1,0 +1,1809 @@
+---
+title: "prac2"
+format: pdf
+editor: visual
+---
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+set.seed(123)
+library(readr)
+library(dplyr)
+library(tidyverse)
+library(lubridate)
+library(zoo)
+library(tidyr)
+library(gt)
+```
+
+## Data Prep
+
+### Stationarity Transformation
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+FRED_QD <- read_csv("../data/2026-10-QD.csv")
+FRED_MD <- read_csv("../data/2026-10-MD.csv")
+
+
+# Extract transformation codes from row 2
+transform_codes <- FRED_QD %>%
+  slice(2) %>%
+  select(-sasdate) %>%
+  unlist(use.names = TRUE) %>%
+  as.numeric()
+
+names(transform_codes) <- names(FRED_QD)[-1]
+
+# Removes unnecessary metadata and changes format on data
+FRED_QD_clean <- FRED_QD %>%
+  slice(-(1:2)) %>%
+  mutate(sasdate = as.Date(sasdate, format = "%m/%d/%Y")) %>%
+  arrange(sasdate)
+
+
+transform_codes_MD <- FRED_MD %>%
+  slice(1) %>%
+  select(-sasdate) %>%
+  unlist(use.names = TRUE) %>%
+  as.numeric()
+
+names(transform_codes_MD) <- names(FRED_MD)[-1]
+
+# Remove metadata and change format of data
+FRED_MD_clean <- FRED_MD %>%
+  slice(-1) %>%
+  mutate(sasdate = as.Date(sasdate, format = "%m/%d/%Y")) %>%
+  arrange(sasdate)
+```
+
+```{r}
+#FRED-QD transformation function
+transform_variable <- function(x, code) {
+
+  if (code == 1) {
+    return(x)
+  }
+
+  if (code == 2) {
+    return(c(NA, diff(x)))
+  }
+  
+  if (code == 3) {
+    return(c(NA, NA, diff(x, differences = 2)))
+  }
+
+  if (code == 4) {
+    return(log(x))
+  }
+
+  if (code == 5) {
+    return(c(NA, diff(log(x))))
+  }
+
+  if (code == 6) {
+    return(c(NA, NA, diff(log(x), differences = 2)))
+  }
+
+  if (code == 7) {
+    growth <- c(NA, diff(x) / head(x, -1))
+    return(c(NA, diff(growth)))
+  }
+  stop("Unknown transformation code: ", code)
+}
+```
+
+```{r}
+save_plot <- function(plot, filename,
+                      width = 12, height = 7) {
+
+  ggsave(
+    filename = paste0("figures/", filename),
+    plot = plot,
+    width = width,
+    height = height,
+    units = "in",
+    dpi = 300,
+    bg = "white"
+  )
+}
+```
+
+
+```{r}
+#Apply transformations
+FRED_QD_transformed <- FRED_QD_clean %>%
+  mutate(
+    across(
+      -sasdate,
+      ~ transform_variable(.x, transform_codes[cur_column()])
+    )
+  )
+
+#Apply transformations
+FRED_MD_transformed <- FRED_MD_clean %>%
+  mutate(
+    across(
+      -sasdate,
+      ~ transform_variable(.x, transform_codes_MD[cur_column()])
+    )
+  )
+
+# annualized GDP growth rate
+FRED_QD_transformed <- FRED_QD_transformed %>%
+  mutate(GDPC1 = 400 * GDPC1)
+```
+
+
+### Missing Data
+
+```{r}
+# Count missing values by variable
+missing_MD <- FRED_MD_transformed %>%
+  summarise(across(-sasdate, ~ sum(is.na(.)))) %>%
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing"
+  ) %>%
+  arrange(desc(missing))
+```
+
+```{r}
+# Remove variables with large number of outliers
+FRED_MD_cleaned <- FRED_MD_transformed %>%
+  select(-ACOGNO, -UMCSENTx, -TWEXAFEGSMTHx, -ANDENOx, -VIXCLSx)
+
+#Transformation removed some first observations, so remove the dates associated with them
+FRED_MD_cleaned <- FRED_MD_cleaned %>%
+  filter(sasdate >= as.Date("1959-03-01"))
+
+FRED_MD_cleaned <- FRED_MD_cleaned %>%
+  mutate(
+    across(
+      -sasdate,
+      ~ na.approx(.x, na.rm = FALSE, maxgap = 2)
+    )
+  )
+
+#For balanced dataset
+FRED_MD_PCA <- FRED_MD_cleaned %>%
+  filter(sasdate <= as.Date("2025-09-01")) %>%
+  drop_na()
+```
+
+
+
+
+### Data Visualization
+
+```{r}
+# Visualization of variables over time 
+time_series <- FRED_QD_clean %>%
+  select(sasdate, GDPC1, INDPRO, UNRATE, CPIAUCSL, HOUST, FEDFUNDS) %>%
+  pivot_longer(
+    -sasdate,
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  ggplot(aes(sasdate, value)) +
+  geom_line() +
+  facet_wrap(~variable, scales = "free_y") +
+  labs(
+    title = "Time series of Selected U.S. Economic Indicators",
+    x = "Date",
+    y = "Value"
+  ) +
+  theme_classic()
+
+time_series
+```
+
+```{r}
+# Visualize trends with recommended transformations applied to acheive stationarity
+time_seres_trans <- FRED_QD_transformed %>%
+  select(sasdate, GDPC1, INDPRO, UNRATE, CPIAUCSL, HOUST, FEDFUNDS, PAYEMS) %>%
+  pivot_longer(
+    -sasdate,
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  ggplot(aes(sasdate, value)) +
+  geom_line() +
+  facet_wrap(~variable, scales = "free_y") +
+  theme_classic() +
+  labs(
+    title = "Transformed Economic Indicators",
+    x = "Date",
+    y = "Transformed value"
+  )
+
+time_seres_trans
+```
+
+
+
+## Exploratory PCA
+
+```{r}
+## Exploratory PCA: Initial Estimation Sample
+
+# Define initial estimation period
+pca_cutoff <- as.Date("2010-12-01")
+
+# Extract initial training sample
+X_train <- FRED_MD_PCA %>%
+  filter(sasdate <= pca_cutoff) %>%
+  select(-sasdate) %>%
+  as.matrix()
+
+# Remove variables with zero or invalid standard deviations
+variable_sds <- apply(X_train, 2, sd)
+
+valid_variables <- is.finite(variable_sds) &
+  variable_sds > 0
+
+X_train <- X_train[
+  ,
+  valid_variables,
+  drop = FALSE
+]
+
+# Calculate training means and standard deviations
+pca_means <- colMeans(X_train)
+pca_sds <- apply(X_train, 2, sd)
+
+# Standardise initial training sample
+X_train_scaled <- scale(
+  X_train,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Estimate PCA
+pca_MD <- prcomp(
+  X_train_scaled,
+  center = FALSE,
+  scale. = FALSE
+)
+```
+
+
+```{r}
+# Calculate proportion of variance explained
+variance_explained <- pca_MD$sdev^2 /
+  sum(pca_MD$sdev^2)
+
+# Create scree data
+scree_data <- data.frame(
+  PC = seq_along(variance_explained),
+  Variance = variance_explained,
+  Cumulative = cumsum(variance_explained)
+)
+
+scree_plot <- ggplot(scree_data, aes(x = PC, y = Variance)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Scree Plot",
+    x = "Principal Component",
+    y = "Proportion of Variance Explained"
+  ) +
+  theme_minimal()
+
+scree_plot
+```
+
+```{r}
+cumulative_plot <- ggplot(scree_data, aes(x = PC, y = Cumulative)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(
+    yintercept = 0.70,
+    linetype = "dashed",
+    colour = "red"
+  ) +
+  labs(
+    title = "Cumulative Variance Explained",
+    x = "Number of Principal Components",
+    y = "Cumulative Proportion of Variance"
+  ) +
+  theme_minimal()
+
+cumulative_plot 
+```
+
+
+```{r}
+# Extract all monthly observations
+X_all <- FRED_MD_PCA %>%
+  select(all_of(names(pca_means))) %>%
+  as.matrix()
+
+# Standardise using initial training sample parameters
+X_all_scaled <- scale(
+  X_all,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Project all observations onto initial PCA loadings
+factors_9 <- as.data.frame(
+  X_all_scaled %*%
+    pca_MD$rotation[, 1:9, drop = FALSE]
+)
+
+# Add dates
+factors_9 <- bind_cols(
+  FRED_MD_PCA %>% select(sasdate),
+  factors_9
+)
+
+# Rename components
+names(factors_9)[-1] <- paste0("PC", 1:9)
+```
+
+### Loadings
+
+```{r}
+# Extract loadings for first 9 components
+loadings_9 <- as.data.frame(
+  pca_MD$rotation[, 1:9]
+)
+
+# Add original variable names
+loadings_9$variable <- rownames(pca_MD$rotation)
+```
+
+```{r}
+for (i in 1:3) {
+
+  component <- paste0("PC", i)
+
+  cat("\n-----------------------------\n")
+  cat(component, " - Top 15 Loadings\n")
+  cat("-----------------------------\n")
+
+  print(
+    loadings_9 %>%
+      arrange(desc(abs(.data[[component]]))) %>%
+      select(variable, all_of(component)) %>%
+      slice_head(n = 15),
+    n = 15
+  )
+}
+```
+
+
+```{r, eval=FALSE}
+# Top 15 absolute loadings for each component
+loading_summary <- map_dfr(1:9, function(i) {
+
+  component <- paste0("PC", i)
+
+  loadings_9 %>%
+    transmute(
+      Component = component,
+      Variable = variable,
+      Loading = .data[[component]],
+      Absolute_Loading = abs(.data[[component]])
+    ) %>%
+    arrange(desc(Absolute_Loading)) %>%
+    slice_head(n = 15)
+})
+
+print(loading_summary, n = Inf)
+```
+
+
+
+```{r}
+# Function to create loading plots
+plot_loadings <- function(component, loadings_data) {
+
+  ggplot(
+    loadings_data %>%
+      slice_max(
+        order_by = abs(.data[[component]]),
+        n = 15
+      ),
+    aes(
+      x = reorder(variable, .data[[component]]),
+      y = .data[[component]],
+      fill = .data[[component]] > 0
+    )
+  ) +
+    geom_col() +
+    coord_flip() +
+    scale_fill_manual(
+      values = c(
+        "TRUE" = "steelblue",
+        "FALSE" = "firebrick"
+      ),
+      guide = "none"
+    ) +
+    labs(
+      title = paste(component, ": Variable Loadings"),
+      subtitle = "15 variables with largest absolute loadings",
+      x = "Variable",
+      y = "Loading"
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(face = "bold"),
+      axis.text.y = element_text(size = 9)
+    )
+}
+```
+
+
+```{r}
+# PC1
+loading_PC1 <- plot_loadings("PC1", loadings_9)
+
+# PC2
+loading_PC2 <- plot_loadings("PC2", loadings_9)
+
+# PC3
+loading_PC3 <- plot_loadings("PC3", loadings_9)
+
+# Display
+loading_PC1
+loading_PC2
+loading_PC3
+```
+
+
+```{r}
+for (i in 1:9) {
+
+  component <- paste0("PC", i)
+
+  cat("\n", component, "\n")
+
+  print(
+    loadings_9 %>%
+      arrange(desc(abs(.data[[component]]))) %>%
+      select(variable, all_of(component)) %>%
+      head(15)
+  )
+}
+```
+
+
+### Scores
+
+```{r}
+# Use factors projected onto initial PCA loadings
+scores_9 <- factors_9
+```
+
+
+```{r}
+ggplot(scores_9, aes(
+  x = sasdate,
+  y = PC1
+)) +
+  geom_line(colour = "steelblue") +
+  labs(
+    title = "Principal Component 1 Over Time",
+    x = "Date",
+    y = "PC1 Score"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+```{r}
+# Extract scores for PC1-PC3
+scores_plot <- factors_9 %>%
+  select(sasdate, PC1, PC2, PC3) %>%
+  pivot_longer(
+    cols = starts_with("PC"),
+    names_to = "Component",
+    values_to = "Score"
+  )
+
+# Plot factor scores
+scores_plot_3 <- ggplot(
+  scores_plot,
+  aes(x = sasdate, y = Score)
+) +
+  geom_line(color = "steelblue", linewidth = 0.6) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  facet_wrap(
+    ~Component,
+    scales = "free_y",
+    ncol = 1
+  ) +
+  labs(
+    title = "Principal Component Scores Over Time",
+    subtitle = "First three estimated economic factors",
+    x = "Date",
+    y = "Factor Score"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold"),
+    strip.text = element_text(face = "bold")
+  )
+
+scores_plot_3
+```
+
+
+```{r}
+factors_df <- scores_9 %>%
+  select(PC1:PC9) %>%
+  mutate(
+    sasdate = FRED_MD_PCA$sasdate
+  ) %>%
+  select(sasdate, everything())
+```
+
+```{r}
+factors_long <- factors_df %>%
+  pivot_longer(
+    cols = starts_with("PC"),
+    names_to = "Factor",
+    values_to = "Score"
+  )
+
+ggplot(factors_long,
+       aes(x = sasdate, y = Score)) +
+  geom_line(color = "steelblue") +
+  facet_wrap(~ Factor, scales = "free_y",
+             ncol = 3) +
+  theme_minimal() +
+  labs(
+    title = "Estimated Principal Component Factors",
+    x = "Date",
+    y = "Factor Score"
+  )
+```
+
+## Dataset Construction
+
+```{r}
+factors_quarterly <- factors_df %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter")
+  ) %>%
+  group_by(qdate) %>%
+  summarise(
+    across(PC1:PC9, ~ mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+# Quarterly GDP growth
+gdp_quarterly <- FRED_QD_transformed %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter"),
+    GDP_growth = GDPC1
+  ) %>%
+  select(qdate, GDP_growth) %>%
+  distinct(qdate, .keep_all = TRUE) %>%
+  arrange(qdate)
+```
+
+
+```{r}
+# Construct quarterly estimation dataset
+DFM_dataset <- factors_quarterly %>%
+  inner_join(
+    gdp_quarterly,
+    by = "qdate"
+  ) %>%
+  arrange(qdate) %>%
+  drop_na() %>%
+  mutate(
+    GDP_lag1 = lag(GDP_growth)
+  )
+```
+
+
+
+```{r}
+DFM_dataset %>%
+  select(qdate, PC1, PC2, PC3) %>%
+  pivot_longer(
+    cols = starts_with("PC"),
+    names_to = "Component",
+    values_to = "Score"
+  ) %>%
+  ggplot(aes(x = qdate, y = Score)) +
+  geom_line(color = "steelblue") +
+  facet_wrap(~ Component, scales = "free_y") +
+  theme_minimal() +
+  labs(
+    title = "Quarterly Principal Component Factors",
+    x = "Date",
+    y = "Factor Score"
+  )
+```
+
+
+## Model 1 - AR 
+
+```{r}
+## Model 1 - AR(1)
+
+# Ensure chronological ordering
+DFM_dataset <- DFM_dataset %>%
+  arrange(qdate)
+
+# Define forecasting period
+forecast_data <- DFM_dataset %>%
+  filter(qdate >= as.Date("2011-01-01"))
+
+# Expanding-window forecasts
+forecast_results_AR <- map_dfr(
+  seq_len(nrow(forecast_data)),
+  function(i) {
+
+    current_test <- forecast_data[i, ]
+    forecast_date <- current_test$qdate
+
+    # Historical observations only
+    estimation_data <- DFM_dataset %>%
+      filter(qdate < forecast_date) %>%
+      drop_na(GDP_growth, GDP_lag1)
+
+    # Check sufficient observations
+    if (nrow(estimation_data) < 10) {
+      stop("Insufficient observations for AR estimation.")
+    }
+
+    # Historical average benchmark
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Forecast
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test)
+    )
+  }
+)
+```
+
+```{r}
+# Forecast accuracy
+accuracy_AR <- forecast_results_AR %>%
+  pivot_longer(
+    cols = c(Naive, AR1),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2, na.rm = TRUE)),
+    MAE = mean(abs(Actual - Predicted), na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+print(accuracy_AR)
+```
+
+```{r}
+forecast_results_AR %>%
+  pivot_longer(
+    cols = c(Actual, Naive, AR1),
+    names_to = "Series",
+    values_to = "GDP_growth"
+  ) %>%
+  ggplot(aes(
+    x = qdate,
+    y = GDP_growth,
+    color = Series
+  )) +
+  geom_line(linewidth = 0.7) +
+  theme_minimal() +
+  labs(
+    title = "Out-of-Sample GDP Growth Forecasts",
+    subtitle = "Actual GDP growth versus model predictions",
+    x = "Quarter",
+    y = "GDP Growth (%)",
+    color = "Series"
+  )
+```
+
+
+## Model 2 - Fixed PCA
+
+```{r}
+# Define number of factors
+n_factors <- 9
+
+# Define initial PCA estimation period
+pca_cutoff <- as.Date("2010-12-01")
+
+# Extract monthly training data
+X_train <- FRED_MD_PCA %>%
+  filter(sasdate <= pca_cutoff) %>%
+  select(-sasdate) %>%
+  as.matrix()
+
+# Check for missing values
+stopifnot(!anyNA(X_train))
+
+# Remove variables with zero or invalid standard deviations
+variable_sds <- apply(X_train, 2, sd)
+
+valid_variables <- is.finite(variable_sds) &
+  variable_sds > 0
+
+X_train <- X_train[, valid_variables, drop = FALSE]
+
+# Calculate training means and standard deviations
+pca_means <- colMeans(X_train)
+pca_sds <- apply(X_train, 2, sd)
+
+# Standardise training data
+X_train_scaled <- scale(
+  X_train,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Estimate fixed PCA
+pca_fixed <- prcomp(
+  X_train_scaled,
+  center = FALSE,
+  scale. = FALSE
+)
+
+# Check that nine factors are available
+stopifnot(ncol(pca_fixed$rotation) >= n_factors)
+
+# Calculate variance explained
+variance_fixed <- pca_fixed$sdev^2 /
+  sum(pca_fixed$sdev^2)
+
+cumulative_variance <- cumsum(variance_fixed)
+
+# Display variance explained by first nine factors
+data.frame(
+  Component = paste0("PC", 1:n_factors),
+  Variance = variance_fixed[1:n_factors],
+  Cumulative = cumulative_variance[1:n_factors]
+)
+
+# Total variance explained by nine factors
+#sum(variance_fixed[1:n_factors])
+```
+
+
+```{r}
+# Extract all monthly observations
+X_all <- FRED_MD_PCA %>%
+  select(all_of(colnames(X_train))) %>%
+  as.matrix()
+
+# Check for missing values
+stopifnot(!anyNA(X_all))
+
+# Standardise using training sample parameters
+X_all_scaled <- scale(
+  X_all,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Project observations onto fixed PCA loadings
+fixed_scores <- X_all_scaled %*%
+  pca_fixed$rotation[, 1:n_factors, drop = FALSE]
+
+# Create monthly factor dataset
+factors_monthly_fixed <- bind_cols(
+  FRED_MD_PCA %>% select(sasdate),
+  as.data.frame(fixed_scores)
+)
+
+names(factors_monthly_fixed)[-1] <-
+  paste0("PC", 1:n_factors)
+```
+
+
+```{r}
+factors_quarterly_fixed <- factors_monthly_fixed %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter")
+  ) %>%
+  group_by(qdate) %>%
+  summarise(
+    across(
+      starts_with("PC"),
+      ~ mean(.x)
+    ),
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Prepare quarterly forecasting dataset
+DFM_fixed <- DFM_dataset %>%
+  arrange(qdate) %>%
+  select(qdate, GDP_growth) %>%
+  mutate(
+    GDP_lag1 = lag(GDP_growth)
+  ) %>%
+  inner_join(
+    factors_quarterly_fixed,
+    by = "qdate"
+  ) %>%
+  arrange(qdate) %>%
+  mutate(
+    across(
+      starts_with("PC"),
+      ~ lag(.x),
+      .names = "{.col}_lag1"
+    )
+  )
+```
+
+```{r}
+# Define forecasting period
+forecast_data <- DFM_fixed %>%
+  filter(qdate >= as.Date("2011-01-01"))
+
+# Expanding-window forecasts
+forecast_results_fixed <- map_dfr(
+  seq_len(nrow(forecast_data)),
+  function(i) {
+
+    current_test <- forecast_data[i, ]
+    forecast_date <- current_test$qdate
+
+    # Historical observations only
+    estimation_data <- DFM_fixed %>%
+      filter(qdate < forecast_date) %>%
+      drop_na()
+
+    # Check sufficient observations
+    if (nrow(estimation_data) <= 11) {
+      stop("Insufficient observations for fixed PCA regression.")
+    }
+
+    # Historical average
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Fixed PCA with nine factors
+    model_factor <- lm(
+      GDP_growth ~ GDP_lag1 +
+        PC1_lag1 + PC2_lag1 + PC3_lag1 +
+        PC4_lag1 + PC5_lag1 + PC6_lag1 +
+        PC7_lag1 + PC8_lag1 + PC9_lag1,
+      data = estimation_data
+    )
+
+    # Check regression rank
+    if (model_factor$rank < 11) {
+      stop("Rank-deficient fixed PCA regression.")
+    }
+
+    # Generate forecasts
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test),
+      PCA_Factor = predict(model_factor, current_test)
+    )
+  }
+)
+```
+
+
+```{r}
+accuracy_fixed <- forecast_results_fixed %>%
+  pivot_longer(
+    cols = c(Naive, AR1, PCA_Factor),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+print(accuracy_fixed)
+```
+
+```{r}
+forecast_plot_data <- forecast_results_fixed %>%
+  select(qdate, Actual, Naive, AR1, PCA_Factor) %>%
+  pivot_longer(
+    cols = c(Actual, Naive, AR1, PCA_Factor),
+    names_to = "Series",
+    values_to = "GDP_growth"
+  )
+
+forecast_graph <- ggplot(
+  forecast_plot_data,
+  aes(x = qdate, y = GDP_growth, colour = Series)
+) +
+  geom_line(linewidth = 0.7) +
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "Naive" = "grey60",
+      "AR1" = "firebrick",
+      "PCA_Factor" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Fixed PCA: Actual vs Predicted GDP Growth",
+    subtitle = "Expanding-window out-of-sample forecasts",
+    x = "Quarter",
+    y = "GDP Growth (%)",
+    colour = "Series"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+forecast_graph
+```
+
+## Model 3 - Recursive PCA
+
+```{r}
+# Monthly macroeconomic indicators
+X_monthly <- FRED_MD_PCA %>%
+  arrange(sasdate)
+
+# Quarterly GDP growth
+gdp_quarterly <- DFM_dataset %>%
+  arrange(qdate) %>%
+  select(qdate, GDP_growth) %>%
+  mutate(
+    GDP_lag1 = lag(GDP_growth)
+  )
+
+# Define number of factors
+n_factors <- 9
+
+# Initial PCA estimation period
+pca_cutoff <- as.Date("2010-12-01")
+```
+
+```{r}
+# Recursive PCA function
+recursive_pca <- function(data, forecast_date, n_factors = 9) {
+
+  # End of previous quarter
+  quarter_end <- forecast_date - days(1)
+
+  # Monthly observations available before forecast quarter
+  X_available_data <- data %>%
+    filter(sasdate <= quarter_end)
+
+  # Extract monthly observations
+  X_available <- X_available_data %>%
+    select(-sasdate) %>%
+    as.matrix()
+
+  # Check for missing values
+  stopifnot(!anyNA(X_available))
+
+  # Remove variables with zero or invalid standard deviations
+  variable_sds <- apply(X_available, 2, sd)
+
+  valid_variables <- is.finite(variable_sds) &
+    variable_sds > 0
+
+  X_available <- X_available[
+    ,
+    valid_variables,
+    drop = FALSE
+  ]
+
+  # Check sufficient observations and variables
+  if (
+    nrow(X_available) <= n_factors ||
+    ncol(X_available) < n_factors
+  ) {
+    stop("Insufficient observations or variables for PCA.")
+  }
+
+  # Recalculate means and standard deviations
+  pca_means <- colMeans(X_available)
+  pca_sds <- apply(X_available, 2, sd)
+
+  # Standardise monthly data
+  X_scaled <- scale(
+    X_available,
+    center = pca_means,
+    scale = pca_sds
+  )
+
+  # Re-estimate PCA
+  pca_recursive <- prcomp(
+    X_scaled,
+    center = FALSE,
+    scale. = FALSE
+  )
+
+  # Extract first nine factor scores
+  scores <- as.data.frame(
+    pca_recursive$x[
+      ,
+      1:n_factors,
+      drop = FALSE
+    ]
+  )
+
+  # Create monthly factor dataset
+  factors_monthly <- bind_cols(
+    X_available_data %>% select(sasdate),
+    scores
+  )
+
+  names(factors_monthly)[-1] <-
+    paste0("PC", 1:n_factors)
+
+  # Aggregate monthly factors to quarterly frequency
+  factors_quarterly <- factors_monthly %>%
+    mutate(
+      qdate = floor_date(sasdate, unit = "quarter")
+    ) %>%
+    group_by(qdate) %>%
+    summarise(
+      across(
+        starts_with("PC"),
+        ~ mean(.x)
+      ),
+      .groups = "drop"
+    )
+
+  return(factors_quarterly)
+}
+```
+
+```{r}
+# Define forecasting dates
+forecast_dates <- gdp_quarterly %>%
+  filter(qdate >= as.Date("2011-01-01")) %>%
+  pull(qdate)
+```
+
+```{r}
+# Recursive PCA expanding-window forecasts
+
+forecast_results_recursive <- map_dfr(
+  forecast_dates,
+  function(forecast_date) {
+
+    # Step 1: Re-estimate PCA using available monthly data
+    factors_quarterly <- recursive_pca(
+      data = X_monthly,
+      forecast_date = forecast_date,
+      n_factors = 9
+    )
+
+    # Step 2: Shift factors forward one quarter
+    # Previous-quarter factors predict current-quarter GDP
+
+    factors_forecast <- factors_quarterly %>%
+      mutate(
+        qdate = qdate %m+% months(3)
+      ) %>%
+      rename_with(
+        ~ paste0(.x, "_lag1"),
+        starts_with("PC")
+      )
+
+    # Step 3: Combine factors with quarterly GDP
+    DFM_recursive <- gdp_quarterly %>%
+      left_join(
+        factors_forecast,
+        by = "qdate"
+      ) %>%
+      arrange(qdate)
+
+    # Step 4: Historical estimation sample only
+    estimation_data <- DFM_recursive %>%
+      filter(qdate < forecast_date) %>%
+      drop_na()
+
+    # Step 5: Current forecast observation
+    current_test <- DFM_recursive %>%
+      filter(qdate == forecast_date) %>%
+      drop_na()
+
+    # Check sufficient observations
+    if (
+      nrow(estimation_data) <= 11 ||
+      nrow(current_test) != 1
+    ) {
+      stop(
+        paste(
+          "Insufficient observations for forecast:",
+          forecast_date
+        )
+      )
+    }
+
+    # Step 6: Historical average
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # Step 7: AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Step 8: Recursive PCA with nine factors
+    model_factor <- lm(
+      GDP_growth ~ GDP_lag1 +
+        PC1_lag1 + PC2_lag1 + PC3_lag1 +
+        PC4_lag1 + PC5_lag1 + PC6_lag1 +
+        PC7_lag1 + PC8_lag1 + PC9_lag1,
+      data = estimation_data
+    )
+
+    # Check regression rank
+    if (model_factor$rank < 11) {
+      stop(
+        paste(
+          "Rank-deficient recursive PCA regression:",
+          forecast_date
+        )
+      )
+    }
+
+    # Step 9: Generate forecasts
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test),
+      PCA_Factor = predict(model_factor, current_test)
+    )
+  }
+)
+
+# Display forecasts
+#head(forecast_results_recursive)
+```
+
+```{r}
+accuracy_recursive <- forecast_results_recursive %>%
+  pivot_longer(
+    cols = c(Naive, AR1, PCA_Factor),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+print(accuracy_recursive)
+```
+
+```{r}
+forecast_results_recursive %>%
+  pivot_longer(
+    cols = c(Actual, Naive, AR1, PCA_Factor),
+    names_to = "Series",
+    values_to = "GDP_growth"
+  ) %>%
+  ggplot(
+    aes(
+      x = qdate,
+      y = GDP_growth,
+      colour = Series
+    )
+  ) +
+  geom_line(linewidth = 0.7) +
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "Naive" = "grey60",
+      "AR1" = "firebrick",
+      "PCA_Factor" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Recursive PCA: Actual vs Predicted GDP Growth",
+    subtitle = "Expanding-window out-of-sample forecasts",
+    x = "Quarter",
+    y = "GDP Growth (%)",
+    colour = "Series"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+
+## Model 4 - Remove Covid
+
+```{r}
+# Define COVID period
+covid_start <- as.Date("2020-01-01")
+covid_end   <- as.Date("2022-01-01")
+
+# Function identifying COVID quarters
+is_covid_quarter <- function(date) {
+  date >= covid_start & date < covid_end
+}
+```
+
+```{r}
+# Ensure chronological ordering
+DFM_dataset <- DFM_dataset %>%
+  arrange(qdate)
+
+# Define forecasting period
+forecast_data <- DFM_dataset %>%
+  filter(qdate >= as.Date("2011-01-01"))
+
+# Expanding-window forecasts excluding COVID
+forecast_results_AR_nocovid <- map_dfr(
+  seq_len(nrow(forecast_data)),
+  function(i) {
+
+    current_test <- forecast_data[i, ]
+    forecast_date <- current_test$qdate
+
+    # Historical observations only, excluding COVID
+    estimation_data <- DFM_dataset %>%
+      filter(
+        qdate < forecast_date,
+        !is_covid_quarter(qdate)
+      ) %>%
+      drop_na(GDP_growth, GDP_lag1)
+
+    # Check sufficient observations
+    if (nrow(estimation_data) < 10) {
+      stop("Insufficient observations for AR estimation.")
+    }
+
+    # Historical average benchmark
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Forecast
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test)
+    )
+  }
+)
+```
+
+```{r}
+# Define forecasting period
+forecast_data <- DFM_fixed %>%
+  filter(qdate >= as.Date("2011-01-01"))
+
+# Expanding-window forecasts excluding COVID
+forecast_results_fixed_nocovid <- map_dfr(
+  seq_len(nrow(forecast_data)),
+  function(i) {
+
+    current_test <- forecast_data[i, ]
+    forecast_date <- current_test$qdate
+
+    # Historical estimation sample excluding COVID
+    estimation_data <- DFM_fixed %>%
+      filter(
+        qdate < forecast_date,
+        !is_covid_quarter(qdate)
+      ) %>%
+      drop_na()
+
+    # Check sufficient observations
+    if (nrow(estimation_data) <= 11) {
+      stop("Insufficient observations for fixed PCA regression.")
+    }
+
+    # Historical average
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Fixed PCA with nine factors
+    model_factor <- lm(
+      GDP_growth ~ GDP_lag1 +
+        PC1_lag1 + PC2_lag1 + PC3_lag1 +
+        PC4_lag1 + PC5_lag1 + PC6_lag1 +
+        PC7_lag1 + PC8_lag1 + PC9_lag1,
+      data = estimation_data
+    )
+
+    # Check regression rank
+    if (model_factor$rank < 11) {
+      stop("Rank-deficient fixed PCA regression.")
+    }
+
+    # Generate forecasts
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test),
+      PCA_Factor = predict(model_factor, current_test)
+    )
+  }
+)
+```
+
+```{r}
+# Recursive PCA excluding COVID observations
+recursive_pca_nocovid <- function(
+    data,
+    forecast_date,
+    n_factors = 9) {
+
+  # End of previous quarter
+  quarter_end <- forecast_date - days(1)
+
+  # All monthly observations available at forecast origin
+  X_available_data <- data %>%
+    filter(sasdate <= quarter_end)
+
+  # Exclude COVID observations from PCA estimation
+  X_train_data <- X_available_data %>%
+    filter(
+      sasdate < covid_start |
+      sasdate >= covid_end
+    )
+
+  # Extract training observations
+  X_train <- X_train_data %>%
+    select(-sasdate) %>%
+    as.matrix()
+
+  # Check for missing values
+  stopifnot(!anyNA(X_train))
+
+  # Remove variables with zero or invalid standard deviations
+  variable_sds <- apply(X_train, 2, sd)
+
+  valid_variables <- is.finite(variable_sds) &
+    variable_sds > 0
+
+  X_train <- X_train[
+    ,
+    valid_variables,
+    drop = FALSE
+  ]
+
+  # Check sufficient observations and variables
+  if (
+    nrow(X_train) <= n_factors ||
+    ncol(X_train) < n_factors
+  ) {
+    stop("Insufficient observations or variables for PCA.")
+  }
+
+  # Calculate training means and standard deviations
+  pca_means <- colMeans(X_train)
+  pca_sds <- apply(X_train, 2, sd)
+
+  # Standardise training data
+  X_train_scaled <- scale(
+    X_train,
+    center = pca_means,
+    scale = pca_sds
+  )
+
+  # Estimate PCA using non-COVID observations only
+  pca_recursive <- prcomp(
+    X_train_scaled,
+    center = FALSE,
+    scale. = FALSE
+  )
+
+  # Extract first nine loadings
+  loadings <- pca_recursive$rotation[
+    ,
+    1:n_factors,
+    drop = FALSE
+  ]
+
+  # Project ALL available observations onto the loadings
+  # This includes COVID observations
+  X_project <- X_available_data %>%
+    select(all_of(names(pca_means))) %>%
+    as.matrix()
+
+  X_project_scaled <- scale(
+    X_project,
+    center = pca_means,
+    scale = pca_sds
+  )
+
+  scores <- as.data.frame(
+    X_project_scaled %*% loadings
+  )
+
+  # Create monthly factor dataset
+  factors_monthly <- bind_cols(
+    X_available_data %>% select(sasdate),
+    scores
+  )
+
+  names(factors_monthly)[-1] <-
+    paste0("PC", 1:n_factors)
+
+  # Aggregate monthly factors to quarterly frequency
+  factors_quarterly <- factors_monthly %>%
+    mutate(
+      qdate = floor_date(sasdate, unit = "quarter")
+    ) %>%
+    group_by(qdate) %>%
+    summarise(
+      across(
+        starts_with("PC"),
+        ~ mean(.x)
+      ),
+      .groups = "drop"
+    )
+
+  return(factors_quarterly)
+}
+```
+
+```{r}
+# Recursive PCA expanding-window forecasts
+forecast_dates <- gdp_quarterly %>%
+  filter(qdate >= as.Date("2011-01-01")) %>%
+  pull(qdate)
+
+forecast_results_recursive_nocovid <- map_dfr(
+  forecast_dates,
+  function(forecast_date) {
+
+    # Step 1: Re-estimate PCA without COVID observations
+    factors_quarterly <- recursive_pca_nocovid(
+      data = X_monthly,
+      forecast_date = forecast_date,
+      n_factors = 9
+    )
+
+    # Step 2: Shift factors forward one quarter
+    factors_forecast <- factors_quarterly %>%
+      mutate(
+        qdate = qdate %m+% months(3)
+      ) %>%
+      rename_with(
+        ~ paste0(.x, "_lag1"),
+        starts_with("PC")
+      )
+
+    # Step 3: Combine factors with quarterly GDP
+    DFM_recursive <- gdp_quarterly %>%
+      left_join(
+        factors_forecast,
+        by = "qdate"
+      ) %>%
+      arrange(qdate)
+
+    # Step 4: Historical estimation sample excluding COVID
+    estimation_data <- DFM_recursive %>%
+      filter(
+        qdate < forecast_date,
+        !is_covid_quarter(qdate)
+      ) %>%
+      drop_na()
+
+    # Step 5: Current forecast observation
+    current_test <- DFM_recursive %>%
+      filter(qdate == forecast_date) %>%
+      drop_na()
+
+    # Check sufficient observations
+    if (
+      nrow(estimation_data) <= 11 ||
+      nrow(current_test) != 1
+    ) {
+      stop(
+        paste(
+          "Insufficient observations for forecast:",
+          forecast_date
+        )
+      )
+    }
+
+    # Step 6: Historical average
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # Step 7: AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Step 8: Recursive PCA with nine factors
+    model_factor <- lm(
+      GDP_growth ~ GDP_lag1 +
+        PC1_lag1 + PC2_lag1 + PC3_lag1 +
+        PC4_lag1 + PC5_lag1 + PC6_lag1 +
+        PC7_lag1 + PC8_lag1 + PC9_lag1,
+      data = estimation_data
+    )
+
+    # Check regression rank
+    if (model_factor$rank < 11) {
+      stop(
+        paste(
+          "Rank-deficient recursive PCA regression:",
+          forecast_date
+        )
+      )
+    }
+
+    # Step 9: Generate forecasts
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test),
+      PCA_Factor = predict(model_factor, current_test)
+    )
+  }
+)
+```
+
+
+```{r}
+# Forecast accuracy: Model 4
+accuracy_model4 <- bind_rows(
+
+  forecast_results_AR_nocovid %>%
+    pivot_longer(
+      cols = c(Naive, AR1),
+      names_to = "Model",
+      values_to = "Predicted"
+    ) %>%
+    mutate(
+      Model = paste0(Model, "_NoCOVID")
+    ),
+
+  forecast_results_fixed_nocovid %>%
+    pivot_longer(
+      cols = c(PCA_Factor),
+      names_to = "Model",
+      values_to = "Predicted"
+    ) %>%
+    mutate(
+      Model = "PCA_Fixed_NoCOVID"
+    ),
+
+  forecast_results_recursive_nocovid %>%
+    pivot_longer(
+      cols = c(PCA_Factor),
+      names_to = "Model",
+      values_to = "Predicted"
+    ) %>%
+    mutate(
+      Model = "PCA_Recursive_NoCOVID"
+    )
+
+) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+print(accuracy_model4)
+```
+
+## Final Comparison and Forecast
+
+```{r}
+# Identify common forecast dates
+common_dates <- Reduce(
+  intersect,
+  list(
+    forecast_results_AR$qdate,
+    forecast_results_fixed$qdate,
+    forecast_results_recursive$qdate,
+    forecast_results_AR_nocovid$qdate,
+    forecast_results_fixed_nocovid$qdate,
+    forecast_results_recursive_nocovid$qdate
+  )
+)
+
+# Combine all forecasts
+all_forecasts <- forecast_results_AR %>%
+  filter(qdate %in% common_dates) %>%
+  select(qdate, Actual, Naive, AR1) %>%
+
+  # Original fixed PCA
+  left_join(
+    forecast_results_fixed %>%
+      select(qdate, PCA_Fixed = PCA_Factor),
+    by = "qdate"
+  ) %>%
+
+  # Original recursive PCA
+  left_join(
+    forecast_results_recursive %>%
+      select(qdate, PCA_Recursive = PCA_Factor),
+    by = "qdate"
+  ) %>%
+
+  # COVID-excluded historical average and AR
+  left_join(
+    forecast_results_AR_nocovid %>%
+      select(
+        qdate,
+        Naive_NoCOVID = Naive,
+        AR1_NoCOVID = AR1
+      ),
+    by = "qdate"
+  ) %>%
+
+  # COVID-excluded fixed PCA
+  left_join(
+    forecast_results_fixed_nocovid %>%
+      select(
+        qdate,
+        PCA_Fixed_NoCOVID = PCA_Factor
+      ),
+    by = "qdate"
+  ) %>%
+
+  # COVID-excluded recursive PCA
+  left_join(
+    forecast_results_recursive_nocovid %>%
+      select(
+        qdate,
+        PCA_Recursive_NoCOVID = PCA_Factor
+      ),
+    by = "qdate"
+  )
+
+# Calculate forecast accuracy across all models
+accuracy_comparison <- all_forecasts %>%
+  pivot_longer(
+    cols = -c(qdate, Actual),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+print(accuracy_comparison)
+```
+
+```{r}
+# Reshape forecast data
+forecast_plot_data <- all_forecasts %>%
+  pivot_longer(
+    cols = -c(qdate, Actual),
+    names_to = "Series",
+    values_to = "GDP_growth"
+  ) %>%
+  bind_rows(
+    all_forecasts %>%
+      transmute(
+        qdate,
+        Series = "Actual",
+        GDP_growth = Actual
+      )
+  )
+
+# Create graph
+ggplot(
+  forecast_plot_data,
+  aes(
+    x = qdate,
+    y = GDP_growth,
+    colour = Series,
+    linetype = Series
+  )
+) +
+
+  geom_line(linewidth = 0.7) +
+
+  geom_vline(
+    xintercept = as.numeric(as.Date("2011-01-01")),
+    linetype = "dashed",
+    colour = "grey40"
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "Naive" = "grey65",
+      "AR1" = "firebrick",
+      "PCA_Fixed" = "steelblue",
+      "PCA_Recursive" = "darkgreen",
+      "Naive_NoCOVID" = "grey40",
+      "AR1_NoCOVID" = "orange",
+      "PCA_Fixed_NoCOVID" = "purple",
+      "PCA_Recursive_NoCOVID" = "brown"
+    )
+  ) +
+
+  labs(
+    title = "GDP Growth: Forecast Comparison",
+    subtitle = "Original versus COVID-excluded estimation",
+    x = "Quarter",
+    y = "GDP Growth (%)",
+    colour = "Model",
+    linetype = "Model"
+  ) +
+
+  theme_minimal() +
+
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 8),
+    plot.title = element_text(face = "bold")
+  )
+```
+
