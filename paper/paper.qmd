@@ -1,13 +1,17 @@
 ---
-title: "Title"
-subtitle: "Subtitle"
-author: "Your Name"
-thanks: "Project repository available at: [https://github.com/peteragao/MATH261A-project-template](https://github.com/peteragao/MATH261A-project-template)."
+title: "Multivariate Applications to Improve GDP Forecasting over Univaraite Models"
+subtitle: "Evaluating GDP Forecasting methods"
+author: "Joshua Kwon"
+thanks: "Project repository available at: [https://github.com/joskwon/Math-257-Project-2](https://github.com/joskwon/Math-257-Project-2)."
 date: today
 date-format: long
-abstract: "Abstract here."
+abstract: "Out-of-Sample GDP Forecasting"
 format: pdf
 bibliography: references.bib
+execute:
+  echo: false
+  message: false
+  warning: false
 ---
 
 ```{r}
@@ -16,41 +20,1404 @@ bibliography: references.bib
 #| message: false
 
 set.seed(123)
+library(readr)
+library(dplyr)
 library(tidyverse)
-library(palmerpenguins)
+library(lubridate)
+library(zoo)
+library(tidyr)
+library(gt)
+library(patchwork)
+library(ggplot2)
+library(gridExtra)
+library(grid)
 ```
+
+```{r, echo=FALSE, warning=FALSE, message=FALSE}
+
+FRED_QD <- read_csv("../data/2026-10-QD.csv")
+FRED_MD <- read_csv("../data/2026-10-MD.csv")
+
+
+# Extract transformation codes from row 2
+transform_codes <- FRED_QD %>%
+  slice(2) %>%
+  select(-sasdate) %>%
+  unlist(use.names = TRUE) %>%
+  as.numeric()
+
+names(transform_codes) <- names(FRED_QD)[-1]
+
+# Removes unnecessary metadata and changes format on data
+FRED_QD_clean <- FRED_QD %>%
+  slice(-(1:2)) %>%
+  mutate(sasdate = as.Date(sasdate, format = "%m/%d/%Y")) %>%
+  arrange(sasdate)
+
+
+transform_codes_MD <- FRED_MD %>%
+  slice(1) %>%
+  select(-sasdate) %>%
+  unlist(use.names = TRUE) %>%
+  as.numeric()
+
+names(transform_codes_MD) <- names(FRED_MD)[-1]
+
+# Remove metadata and change format of data
+FRED_MD_clean <- FRED_MD %>%
+  slice(-1) %>%
+  mutate(sasdate = as.Date(sasdate, format = "%m/%d/%Y")) %>%
+  arrange(sasdate)
+```
+
+```{r}
+#FRED-QD transformation function
+transform_variable <- function(x, code) {
+
+  if (code == 1) {
+    return(x)
+  }
+
+  if (code == 2) {
+    return(c(NA, diff(x)))
+  }
+  
+  if (code == 3) {
+    return(c(NA, NA, diff(x, differences = 2)))
+  }
+
+  if (code == 4) {
+    return(log(x))
+  }
+
+  if (code == 5) {
+    return(c(NA, diff(log(x))))
+  }
+
+  if (code == 6) {
+    return(c(NA, NA, diff(log(x), differences = 2)))
+  }
+
+  if (code == 7) {
+    growth <- c(NA, diff(x) / head(x, -1))
+    return(c(NA, diff(growth)))
+  }
+  stop("Unknown transformation code: ", code)
+}
+```
+
+```{r}
+#Apply transformations
+FRED_QD_transformed <- FRED_QD_clean %>%
+  mutate(
+    across(
+      -sasdate,
+      ~ transform_variable(.x, transform_codes[cur_column()])
+    )
+  )
+
+#Apply transformations
+FRED_MD_transformed <- FRED_MD_clean %>%
+  mutate(
+    across(
+      -sasdate,
+      ~ transform_variable(.x, transform_codes_MD[cur_column()])
+    )
+  )
+
+# annualized GDP growth rate
+FRED_QD_transformed <- FRED_QD_transformed %>%
+  mutate(GDPC1 = 400 * GDPC1)
+```
+
+```{r}
+# Remove variables with large number of outliers
+FRED_MD_cleaned <- FRED_MD_transformed %>%
+  select(-ACOGNO, -UMCSENTx, -TWEXAFEGSMTHx, -ANDENOx, -VIXCLSx)
+
+#Transformation removed some first observations, so remove the dates associated with them
+FRED_MD_cleaned <- FRED_MD_cleaned %>%
+  filter(sasdate >= as.Date("1959-03-01"))
+
+FRED_MD_cleaned <- FRED_MD_cleaned %>%
+  mutate(
+    across(
+      -sasdate,
+      ~ na.approx(.x, na.rm = FALSE, maxgap = 2)
+    )
+  )
+
+#For balanced dataset
+FRED_MD_PCA <- FRED_MD_cleaned %>%
+  filter(sasdate <= as.Date("2025-09-01")) %>%
+  drop_na()
+```
+
 
 # Introduction
 
+The growth rate of real gross domestic product (GDP) measured by the US Bureau of Economic Analysis (BEA) is a key metric of the pace of economic activity and is one variable included in the economic projections of the Federal Reserve Board members and Bank presidents in their Federal Open Market Committee (FOMC) meeting. The monetary policy decisions they make are made based on assessments of current and future economic conditions using incomplete data. Because most data is released with a lag and are subject to revisions, forecasting is an important task for central banks. Additionally, with improved technology, we now have access to more time series data that can be used to better capture current economic conditions. Economic conditions evolve continuously, but GDP is measured and released quarterly. 
+
+This study investigates whether incorporating information from a large set of macroeconomic indicators through principal component analysis (PCA) improves forecasts of U.S. real GDP growth relative to traditional univariate forecasting models. Although GDP's historical values provide useful information about future growth, they may not fully capture broader movements across the economy. PCA provides a way to summarize information from a large number of potentially correlated economic indicators into a smaller set of common factors. An additional question is whether allowing these factors to evolve over time improves forecasting performance. While recursively estimating PCA allows the factor structure to adapt to changing economic conditions, maintaining fixed loadings may provide a more consistent representation of the underlying macroeconomic relationships.
+
+To investigate these questions, the analysis uses monthly macroeconomic indicators from the FRED-MD dataset and quarterly GDP data from FRED-QD. PCA is applied to the monthly indicators to extract nine principal components, which are aggregated into quarterly factor scores and incorporated into GDP growth forecasting models. Three forecasting approaches are evaluated: a univariate AR(1) model, a fixed PCA factor-augmented model, and a recursive PCA factor-augmented model. A historical mean forecast is also included as a benchmark. Forecasts are generated using an expanding-window pseudo-out-of-sample exercise beginning in 2011, with model performance evaluated using Root Mean Squared Error (RMSE) and Mean Absolute Error (MAE).
+
+The results suggest that incorporating macroeconomic factors through PCA improves GDP growth forecasting performance relative to the univariate benchmarks. The fixed PCA model achieves the strongest overall performance, producing an RMSE of 5.272 and an MAE of 2.492, compared with an RMSE of 6.195 and an MAE of 2.517 for the historical mean. The recursive PCA model also achieves a lower RMSE than both univariate benchmarks, although its MAE is slightly higher than that of the historical mean. Interestingly, the fixed PCA specification outperforms the recursive alternative, suggesting that allowing the estimated factor structure to evolve over time does not necessarily improve forecasting accuracy. These findings highlight the potential value of incorporating broader macroeconomic information into GDP forecasts while demonstrating the importance of how common economic factors are estimated.
+
 # Data
 
-Data from Fred Database
+For this project, I use two macroeconomic datasets published by the Federal Reserve Bank of St. Louis, FRED-MD and FRED-QD. FRED-MD [@fredmd] is a large monthly database containing 126 U.S. macroeconomic and financial time series variables, while FRED-QD [@fredqd] provides an alternative quarterly database containing 245 U.S. macroeconomic and financial time series variables. Data for the FRED-MD dataset started to be published on January 1st 1959 and continues up until the present for a total of 813 months observed, and data for the FRED-QD dataset started to be published on March 1st 1959 for a total of 271 quarters observed. These databases provide observations across several dimensions of economic activity, including output and income, employment, consumption, housing, interest rates, prices, and financial markets.
 
-Stationarity applied to dataset to remove time trends
+I use the monthly FRED-MD dataset to extract the principal component factors that will serve as the predictor variables used in the forecasting models. We will summarize the wide macroeconomic scope and frequent recordings into a smaller set of common factors. The quarterly FRED-QD dataset contains the quarterly GDP outcome variable that I will forecast. Combining the two datasets allows me to use the frequent, monthly macroeconomic data to predict quarterly GDP growth forecasts.
 
-Different measurement units, so standardized into units of standard deviations 
+```{r}
+# Descriptive statistics for selected quarterly indicators
 
-Missing values can affect PCA, so impute using EM
+descriptive_stats <- FRED_QD_clean %>%
+  select(
+    GDPC1, INDPRO, UNRATE, CPIAUCSL,
+    HOUST, FEDFUNDS
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "Variable",
+    values_to = "Value"
+  ) %>%
+  mutate(
+    Variable = recode(
+      Variable,
+      GDPC1 = "Real GDP",
+      INDPRO = "Industrial Production",
+      UNRATE = "Unemployment Rate",
+      CPIAUCSL = "Consumer Price Index",
+      HOUST = "Housing Starts",
+      FEDFUNDS = "Federal Funds Rate"
+    )
+  ) %>%
+  group_by(Variable) %>%
+  summarise(
+    Observations = sum(!is.na(Value)),
+    Mean = mean(Value, na.rm = TRUE),
+    SD = sd(Value, na.rm = TRUE),
+    Minimum = min(Value, na.rm = TRUE),
+    Maximum = max(Value, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
 
-some eocnomic time series data started latee. these led to extremem missing values and the variables were removed 
+```{r}
+#| label: tbl-descriptive
+#| tbl-cap: "Descriptive statistics for selected U.S. macroeconomic indicators"
+
+descriptive_stats %>%
+  gt() %>%
+  fmt_number(
+    columns = c(Mean, SD, Minimum, Maximum),
+    decimals = 2
+  ) %>%
+  cols_label(
+    Variable = "Variable",
+    Observations = "N",
+    Mean = "Mean",
+    SD = "Std. Dev.",
+    Minimum = "Minimum",
+    Maximum = "Maximum"
+  )
+```
 
 
+Table @tbl-descriptive presents descriptive statistics for several macroeconomic indicators from FRED-QD. These variables capture different dimensions of the economy, including real output, industrial production, labor market conditions, consumer prices, housing activity, and monetary policy. The differences in their means and standard deviations also illustrate why standardization is necessary before applying principal component analysis. From @tbl-descriptive we see that the original datasets contain variables measured in different units and scales. To make the variables suitable for principal component analysis, the recommended stationarity transformations, provided by the FRED databases, are applied to their respective series. Depending on the assigned code, variables are transformed to be given in terms of levels, differences, log-transformations, or log differences. 
+
+The purpose of these transformations is to reduce time trends and achieve approximate stationarity in the macroeconomic time series before conducting the principal component analysis. Non-stationary variables can cause PCA to identify common trends rather than economically meaningful co-movements. As seen in @fig-nonstationary Both industrial production and gdp tend to increase over time because of long-term economic growth. If we perform principal component analysis before stationarity, even if their economic movements are largely unrelated, they may exhibit a strong positive correlation because of the shared upward trend. Since PCA identifies directions of maximum variance in the dataset, if most of the variance comes from long-term trends, PCA may primarily capture those trends rather than the common movements across variables. Compared with the original series, the transformed variables in @fig-stationary exhibit reduced trends and more stable movements over time.
+
+```{r}
+#| label: fig-nonstationary
+#| fig-cap: "Time Series of Selected Quarterly U.S. Economic Indicators"
+# Visualization of variables over time 
+time_series <- FRED_QD_clean %>%
+  select(sasdate, GDPC1, INDPRO, UNRATE, CPIAUCSL, HOUST, FEDFUNDS) %>%
+  pivot_longer(
+    -sasdate,
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  mutate(
+    variable = recode(
+      variable,
+      GDPC1 = "Real GDP",
+      INDPRO = "Industrial Production",
+      UNRATE = "Unemployment Rate",
+      CPIAUCSL = "Consumer Price Index",
+      HOUST = "Housing Starts",
+      FEDFUNDS = "Federal Funds Rate"
+    )
+  ) %>%
+  ggplot(aes(sasdate, value)) +
+  geom_line() +
+  facet_wrap(~variable, scales = "free_y") +
+  labs(
+    title = "Time series of Selected U.S. Economic Indicators",
+    x = "Date",
+    y = "Value"
+  ) +
+  theme_classic()
+
+time_series
+```
+
+
+```{r}
+#| label: fig-stationary
+#| fig-cap: "Selected U.S. Macroeconomic Indicators After Stationarity Transformations"
+# Visualize trends with recommended transformations applied to acheive stationarity
+time_seres_trans <- FRED_QD_transformed %>%
+  select(sasdate, GDPC1, INDPRO, UNRATE, CPIAUCSL, HOUST, FEDFUNDS) %>%
+  pivot_longer(
+    -sasdate,
+    names_to = "variable",
+    values_to = "value"
+  ) %>%
+  mutate(
+    variable = recode(
+      variable,
+      GDPC1 = "Real GDP",
+      INDPRO = "Industrial Production",
+      UNRATE = "Unemployment Rate",
+      CPIAUCSL = "Consumer Price Index",
+      HOUST = "Housing Starts",
+      FEDFUNDS = "Federal Funds Rate"
+    )
+  ) %>%
+  ggplot(aes(sasdate, value)) +
+  geom_line() +
+  facet_wrap(~variable, scales = "free_y") +
+  theme_classic()+
+  labs(
+    title = "Transformed Economic Indicators",
+    x = "Date",
+    y = "Transformed value"
+  )
+
+time_seres_trans
+```
+
+
+Quarterly real GDP (GDPC1) is also transformed to obtain a form of growth. Following its recommended transformation, the quarterly log difference is then multiplied by 400 to express GDP growth at an annualized rate. This scaling approximates the annualized percentage growth rate and allows us to interpret the forecasting results as percentages.
+
+
+```{r}
+# Missing observations by variable
+missing_summary <- FRED_MD_transformed %>%
+  summarise(
+    across(-sasdate, ~ sum(is.na(.)))
+  ) %>%
+  pivot_longer(
+    everything(),
+    names_to = "Variable",
+    values_to = "Missing"
+  ) %>%
+  mutate(
+    Missing_Percent = round(
+      Missing / nrow(FRED_MD_transformed) * 100, 2
+    ),
+    Decision = if_else(
+      Variable %in% c(
+        "ACOGNO", "UMCSENTx", "TWEXAFEGSMTHx",
+        "ANDENOx", "VIXCLSx"
+      ),
+      "Excluded",
+      "Retained"
+    )
+  ) %>%
+  arrange(desc(Missing))
+
+# Summary of excluded variables
+missing_dropped <- missing_summary %>%
+  filter(Decision == "Excluded") %>%
+  select(Variable, Missing, Missing_Percent)
+```
+
+```{r}
+#| label: tbl-missing
+#| tbl-cap: "Missing observations in excluded FRED-MD variables after stationarity transformations"
+missing_dropped %>%
+  gt()%>%
+  cols_label(
+    Variable = "Variable",
+    Missing = "Missing Observations",
+    Missing_Percent = "Missing (%)"
+  ) %>%
+  fmt_number(
+    columns = Missing_Percent,
+    decimals = 2
+  )
+```
+
+Missing observations can affect principal component analysis, as this method relies on estimating the covariance structure across the included variables. If different variables contain missing observations, the relationships between them may be estimated using inconsistent samples, potentially affecting the resulting principal components and factor loadings. To address missing observations, first, I removed five monthly series, ACOGNO, UMCSENTx, TWEXAFEGSMTHx, ANDENOx, and VIXCLSx, as seen in @tbl-missing, from the analysis due to concerns regarding extreme observations. The monthly sample is then restricted to begin in March 1959 to account for initial observations lost by taking differences and other transformations.
+
+For the remaining monthly variables, short gaps of no more than two consecutive observations are interpolated using linear approximation. This procedure preserves observations where missing values are limited while avoiding extensive interpolation across longer gaps. Any remaining missing observations are subsequently removed, to produce a balanced dataset for factor extraction. After all transformations and cleaning adjustments are applied, we have a dataset composed of 789 monthly measurements across 122 macroeconomic time series variables.
+
+An important limitation of this dataset is the significant economic disruption which occurred during the COVID-19 pandemic. The pandemic represented an exceptional macroeconomic shock, producing sharp changes in output, employment, industrial production, and other economic indicators. For example, the unemployment rate reached 13.00% as seen in @tbl-descriptive, while several other indicators also experienced unusually large movements. These observations are important because principal component analysis identifies components that explain the greatest proportion of variation in the data. Consequently, an extreme event such as the pandemic may exert considerable influence on the estimated covariance structure and factor loadings, potentially causing the extracted components to reflect pandemic-related variation rather than only the underlying common movements in the economy.
 
 # Methods
 
-First run PCA on dataset (will used fixed pca to make forecasts)
+Principal Compenents Analysis (PCA) is a dimension-reduction technique that transforms a large number of potentially correlated variables into a smaller number of uncorrelated components. I will apply PCA to the monthly FRED-MD dataset to extract a smaller set of common factors representing broader movements in the U.S. economy. This way I can retain much of the variation in the original dataset as possible while reducing the number of variables required for my forecast. Additionally, without standardization, variables with larger variances could disproportionately influence the estimated principal components and dominate the first principal components. PCA produces a set of principal components, which are ordered according to the proportion of total variance they explain. The first principal component explains the greatest amount of variation, with each subsequent component explaining the greatest remaining variation subject to being orthogonal to the preceding components.
 
-Observe scree to find number of factors to use
+The variable to be forecast is annualized real GDP growth, $y_t = 400\left[\ln(\text{GDP}_t) - \ln(\text{GDP}_{t-1})\right]$, where $\text{GDP}_t$ is real GDP in quarter $t$. Every forecast of $y_t$ uses only information available through quarter $t-1$.
 
-Observe loadings and score
+To summarize the $p$ monthly FRED-MD series, I use principal component analysis. Each series is first standardized, $z_{im} = (X_{im} - \bar{X}_i)/s_i$, where $X_{im}$ is series $i$ in month $m$ and $\bar{X}_i$ and $s_i$ are its sample mean and standard deviation, so variables with large measurement units do have a large influence on a series' weight. PCA then finds the eigenvectors of the correlation matrix,
 
-Perform forecast
+$$
+\hat{S} v_j = \lambda_j v_j, \qquad \hat{S} = \frac{1}{n-1} Z^{\top} Z,
+$$
+where $Z$ is the $n \times p$ matrix of standardized data and $\lambda_1 \ge \lambda_2 \ge \dots$. The eigenvector $v_j$ contains the loadings of component $j$, and its eigenvalue $\lambda_j$ measures the variation it explains. The monthly factor scores are $f_m = V_q^{\top} z_m$, where $V_q$ holds the first $q$ eigenvectors, and they are averaged within each quarter to give $F_{j,t}$. I retain $q = 9$ components, chosen from the scree plot shown in @fig-scree and cumulative variance explained in the training sample ending December 2010. The first nine components together explain about 50.6% of the variation in that sample.
 
-Recursive out-of-sample test
+I will compare two univariate benchmarks, one which uses only historical GDP growth, with two multivariate models, which uses information from the extracted factors. All models are estimated by ordinary least squares.
 
-LAst 2 quarters as visualization
+The historical mean forecasts growth with the average of all previously observed values, $\hat{y}_t = \frac{1}{T_t}\sum_{s=1}^{T_t} y_s$, where $T_t$ is the number of quarters observed before $t$. The autoregressive model is
 
+$$
+y_t = \alpha + \phi\, y_{t-1} + \varepsilon_t,
+$$
+
+where $\alpha$ is the intercept, $\phi$ the history of growth, and $\varepsilon_t$ the error term. The two factor-augmented models add the lagged factor scores:
+
+$$
+y_t = \alpha + \phi\, y_{t-1} + \sum_{j=1}^{9} \beta_j F_{j,t-1} + \varepsilon_t,
+$$
+
+where $F_{j,t-1}$ is the previous-quarter score of component $j$ and $\beta_j$ its relationship with current growth, holding the other predictors fixed. The models differ in how the factors are built. In the fixed PCA model, the loadings are estimated once from data through December 2010, and for all later months, the factors keep constant. In the recursive PCA model, the loadings are re-estimated at each forecast using all monthly data through the end of quarter $t-1$. The coefficients then carry an origin subscript ($\alpha_t$, $\phi_t$, $\beta_{j,t}$), and the factors are written $F_{j,s}^{(t)}$ for the PCA estimated at origin $t$. This lets the factors adapt over time, but they can also shift between origins, adding estimation noise.
+
+I will evaluate each model with 
+
+$$
+\text{RMSE} = \sqrt{\frac{1}{T}\sum_{t=1}^{T}(y_t - \hat{y}_t)^2},
+\qquad
+\text{MAE} = \frac{1}{T}\sum_{t=1}^{T}\left|y_t - \hat{y}_t\right|,
+$$
+
+where $T$ is the number of forecast quarters. RMSE penalizes large errors more heavily, while MAE weighs errors in proportion to their size.
+
+The pandemic produced extreme observations that I expect will have an effect on my models. PCA is driven by variance, so the recursive model's loadings, re-estimated with the pandemic months, may partly reflect pandemic-specific co-movement and have worse results. OLS also gives extreme points heavy weight, and because RMSE squares errors, a few pandemic quarters can dominate it.
+
+To evaluate whether dimension reduction improves GDP growth forecasts, I will compare three forecasting models a univariate autoregressive model, a fixed PCA factor-augmented autoregression, and a recursive PCA factor-augmented autoregression. The dependent variable in each model is quarterly real GDP growth, denoted by $y_t$. Forecasting begins in 2011, with each model generating one-quarter-ahead forecasts using information available from previous periods.
+
+The first model provides two univariate benchmarks: a historical mean forecast and an autoregressive model.
+
+The historical mean benchmark assumes that the best forecast of future GDP growth is the average of previously observed GDP growth:
+
+$$
+\hat{y}_{t}^{\text{Mean}} = \frac{1}{T_t}\sum_{s=1}^{T_t} y_s
+$$
+where $T_t$ represents the number of historical observations available at forecast point, $t$. The Autoregressive model uses the previous quarter's GDP growth rate to predict future growth. 
+$$y_t = \alpha + \phi y_{t-1} + \varepsilon_t$$
+where $y_t$ is quarterly GDP growth in period $t$, $\alpha$ is the intercept, $\phi$ measures the relationship between current and previous-quarter GDP growth, $y_{t-1}$ is GDP growth in the previous quarter, and $\varepsilon_t$ is the error term.
+
+These two models will serve as benchmarks to determine whether incorporating additional macroeconomic information through PCA improves forecasting estimates.
+
+The second model extends the autoregresive benchmark model by including the extracted factors from the principal component analysis. The PCA loadings are estimated using an initial training sample ending in December 2010. This initial sample is used to estimate the PCA loadings and are held fixed throughout the forecasting period.
+
+Monthly macroeconomic observations are standardized using the initial training sample means and standard deviations and projected onto the fixed PCA loadings to obtain factor scores. The monthly factor scores are then averaged within each calendar quarter.
+
+The forecasting equation is given by
+$$y_t = \alpha + \phi y_{t-1} + \sum_{j=1}^{9}\beta_j F_{j,t-1} + \varepsilon_t$$
+where $y_t$ is current-quarter GDP growth and $y_{t-1}$ is previous-quarter GDP growth. $F_{j,t-1}$ represents the previous-quarter score of principal component $j$ and $\beta_j$ is the relationship between factor $j$ and current GDP growth, conditional on the other explanatory variables.$\alpha$ is the intercept and $\varepsilon_t$ is the error term.
+
+Nine principal components are included in the regression. Using lagged factor scores ensures that the forecasting model only incorporates information from the previous quarter when predicting current-quarter GDP growth.
+
+Unlike the AR(1) model, which relies exclusively on historical GDP growth, the fixed PCA model incorporates information from a broad set of macroeconomic indicators. This allows the model to capture common movements across the economy that may provide additional information about future GDP growth.
+
+An important feature of this specification is that the PCA loadings remain unchanged throughout the forecasting period. Consequently, the model maintains a consistent definition of the estimated factors over time.
+
+The third model follows the same factor-augmented forecasting model but allows the PCA loadings to change over time. Rather than estimating PCA once using an initial training sample, the recursive approach re-estimates PCA at each forecast using all available monthly macroeconomic observations up to the end of the previous quarter. The resulting monthly factor scores are aggregated into quarterly averages and used alongside lagged GDP growth to estimate the forecasting regression.
+
+The forecasting equation is given by
+$$y_t = \alpha_t + \phi_t y_{t-1} + \sum_{j=1}^{9}\beta_{j,t}F_{j,t-1}^{(t)} + \varepsilon_t$$
+where $F_{j,t-1}^{(t)}$ represents the previous-quarter factor score obtained using PCA estimated at forecast origin $t$. $\alpha_t$, $\phi_t$, and $\beta_{j,t}$ are the regression coefficients estimated using the available historical sample at forecast origin $t$.
+
+This approach allows the estimated factors to change as the underlying relationships between macroeconomic variables change over time. However, continuously re-estimating PCA factors may also introduce additional variation into the estimated factors and their loadings, leaving them sucesptible to the shocks previously mentioned.
+
+All three forecasting approaches are evaluated using a pseudo-out-of-sample forecasting exercise beginning in 2011. At each forecast, the models are estimated using an expanding historical sample, with the next quarter treated as the forecast observation. I take repeated forecasts using an expanding-window approach where an initial estimation sample is used to estimate the forecasting regression and a forecast is generated for the next quarter. The actual GDP growth observation becomes available and is then added to the historical estimation sample and the model is re-estimated and used to generate the next forecast until the end of the sample. The fixed PCA model retains its original PCA loadings throughout this process, whereas the recursive PCA model re-estimates its PCA loadings at each forecast origin.
+
+All computations were carried out in R [@R-program].
 
 # Results
+
+```{r}
+## Exploratory PCA: Initial Estimation Sample
+
+# Define initial estimation period
+pca_cutoff <- as.Date("2010-12-01")
+
+# Extract initial training sample
+X_train <- FRED_MD_PCA %>%
+  filter(sasdate <= pca_cutoff) %>%
+  select(-sasdate) %>%
+  as.matrix()
+
+# Remove variables with zero or invalid standard deviations
+variable_sds <- apply(X_train, 2, sd)
+
+valid_variables <- is.finite(variable_sds) &
+  variable_sds > 0
+
+X_train <- X_train[
+  ,
+  valid_variables,
+  drop = FALSE
+]
+
+# Calculate training means and standard deviations
+pca_means <- colMeans(X_train)
+pca_sds <- apply(X_train, 2, sd)
+
+# Standardise initial training sample
+X_train_scaled <- scale(
+  X_train,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Estimate PCA
+pca_MD <- prcomp(
+  X_train_scaled,
+  center = FALSE,
+  scale. = FALSE
+)
+```
+
+```{r}
+# Calculate proportion of variance explained
+variance_explained <- pca_MD$sdev^2 /
+  sum(pca_MD$sdev^2)
+
+# Create scree data
+scree_data <- data.frame(
+  PC = seq_along(variance_explained),
+  Variance = variance_explained,
+  Cumulative = cumsum(variance_explained)
+)
+```
+
+
+```{r}
+#| label: fig-scree
+#| fig-cap: "Scree and Cumulative Variance Plot of Principal Components"
+scree_plot <- ggplot(scree_data, aes(x = PC, y = Variance)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Scree Plot",
+    x = "Principal Component",
+    y = "Proportion of Variance Explained"
+  ) +
+  theme_minimal()
+
+cumulative_plot <- ggplot(scree_data, aes(x = PC, y = Cumulative)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(
+    yintercept = 0.70,
+    linetype = "dashed",
+    colour = "red"
+  ) +
+  labs(
+    title = "Cumulative Variance Explained",
+    x = "Number of Principal Components",
+    y = "Cumulative Proportion of Variance"
+  ) +
+  theme_minimal()
+
+# Combine plots into one figure
+combined_plot <- scree_plot + cumulative_plot +
+  plot_layout(ncol = 2)
+
+combined_plot
+```
+
+From the scree plot shown in @fig-scree I notice that most of the variance explained by the principal components comes from the first nine. Although only around 50.6% of the variance in the dataset is explained by the first nine factors I will use nine factors for my analysis.
+
+```{r}
+# Extract all monthly observations
+X_all <- FRED_MD_PCA %>%
+  select(all_of(names(pca_means))) %>%
+  as.matrix()
+
+# Standardise using initial training sample parameters
+X_all_scaled <- scale(
+  X_all,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Project all observations onto initial PCA loadings
+factors_9 <- as.data.frame(
+  X_all_scaled %*%
+    pca_MD$rotation[, 1:9, drop = FALSE]
+)
+
+# Add dates
+factors_9 <- bind_cols(
+  FRED_MD_PCA %>% select(sasdate),
+  factors_9
+)
+
+# Rename components
+names(factors_9)[-1] <- paste0("PC", 1:9)
+```
+
+```{r}
+# Extract loadings for first 9 components
+loadings_9 <- as.data.frame(
+  pca_MD$rotation[, 1:9]
+)
+
+# Add original variable names
+loadings_9$variable <- rownames(pca_MD$rotation)
+```
+
+
+```{r}
+#| label: tbl-loadings
+#| tbl-cap: "Principal Components Loadings for the First 3 Principal Components"
+
+top_loadings_table <- bind_cols(
+  loadings_9 %>%
+    arrange(desc(abs(PC1))) %>%
+    slice_head(n = 10) %>%
+    transmute(PC1_Variable = variable, PC1_Loading = PC1),
+
+  loadings_9 %>%
+    arrange(desc(abs(PC2))) %>%
+    slice_head(n = 10) %>%
+    transmute(PC2_Variable = variable, PC2_Loading = PC2),
+
+  loadings_9 %>%
+    arrange(desc(abs(PC3))) %>%
+    slice_head(n = 10) %>%
+    transmute(PC3_Variable = variable, PC3_Loading = PC3)
+)
+
+knitr::kable(
+  top_loadings_table,
+  digits = 4,
+  row.names = FALSE,
+  col.names = c(
+    "PC1 Variable", "Loading",
+    "PC2 Variable", "Loading",
+    "PC3 Variable", "Loading"
+  ),
+  caption = "Top 10 Loadings for the First Three Principal Components"
+)
+```
+
+The factor loadings in @tbl-loadings provides insight into the economic information captured by the estimated principal components. Loadings represent the contribution of each original variable to a principal component. Variables with larger absolute loadings have a stronger association with that component. The sign indicates the direction of the relationship. For example, variables with positive loadings move in the same direction as the component, while variables with negative loadings move in the opposite direction.
+
+The first component appears to capture real economic activity, with the largest loadings concentrated among industrial production, manufacturing and employment indicators. In particular, variables such as USGOOD, PAYEMS, IPMANSICS and MANEMP have relatively large positive loadings, suggesting that this component reflects common movements in production and labour market conditions.
+
+The second component appears to capture inflation and price developments. Its largest loadings are associated with consumer price indices and personal consumption expenditure prices, including CUSR0000SAC, CPIAUCSL and PCEPI. The consistently positive loadings across these variables suggest that the component reflects common movements in consumer and producer prices.
+
+The third component appears to capture financial market conditions and interest rate spreads. This is reflected in the relatively large negative loadings on variables such as T10YFFM, AAAFFM, T5YFFM and BAAFFM, which measure spreads between different interest rates and yields. The common direction of these loadings suggests that the component captures movements in the relationship between longer-term interest rates, corporate bond yields and the federal funds rate.
+
+Overall, the loadings shows that the first three principal components capture dimensions relating to real economic activity, inflation and financial market conditions from the large macroeconomic dataset.
+
+```{r}
+# Use factors projected onto initial PCA loadings
+scores_9 <- factors_9
+```
+
+```{r}
+factors_df <- scores_9 %>%
+  select(PC1:PC9) %>%
+  mutate(
+    sasdate = FRED_MD_PCA$sasdate
+  ) %>%
+  select(sasdate, everything())
+```
+
+```{r}
+#| label: fig-score
+#| fig-cap: "Principal Component Factor Scores Against Time" 
+factors_long <- factors_df %>%
+  pivot_longer(
+    cols = starts_with("PC"),
+    names_to = "Factor",
+    values_to = "Score"
+  ) %>%
+  filter(Factor %in% c("PC1", "PC2", "PC3"))
+
+ggplot(factors_long,
+       aes(x = sasdate, y = Score)) +
+  geom_line(color = "steelblue") +
+  facet_wrap(~ Factor, scales = "free_y",
+             ncol = 3) +
+  theme_minimal() +
+  labs(
+    x = "Date",
+    y = "Factor Score"
+  )
+```
+In PCA, the factor scores are weighted combinations of the standardized economic variables. For my dataset, they measure the position of the economy along each common factor. Larger absolute scores indicator stronger movements in that dimension of the economy, allowing us to track changes in economic conditions. 
+
+As previously discusses, PC1 has strong positive loadings on industrial production, manufacturing employment, total employment and capacity utilization. Therefore, a high positive PC1 score indicates a month characterized by relatively strong movements in these economic activity indicators. Conversely, a negative PC1 score indicates a month of weak economic activity. We can see this in @fig-score where the COVID-19 and 2008 Financial Crisis correspond with a dip in the score plot.
+
+
+```{r}
+factors_quarterly <- factors_df %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter")
+  ) %>%
+  group_by(qdate) %>%
+  summarise(
+    across(PC1:PC9, ~ mean(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+# Quarterly GDP growth
+gdp_quarterly <- FRED_QD_transformed %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter"),
+    GDP_growth = GDPC1
+  ) %>%
+  select(qdate, GDP_growth) %>%
+  distinct(qdate, .keep_all = TRUE) %>%
+  arrange(qdate)
+```
+
+
+```{r}
+# Construct quarterly estimation dataset
+DFM_dataset <- factors_quarterly %>%
+  inner_join(
+    gdp_quarterly,
+    by = "qdate"
+  ) %>%
+  arrange(qdate) %>%
+  drop_na() %>%
+  mutate(
+    GDP_lag1 = lag(GDP_growth)
+  )
+```
+
+
+```{r}
+## Model 1 - AR(1)
+
+# Ensure chronological ordering
+DFM_dataset <- DFM_dataset %>%
+  arrange(qdate)
+
+# Define forecasting period
+forecast_data <- DFM_dataset %>%
+  filter(qdate >= as.Date("2011-01-01"))
+
+# Expanding-window forecasts
+forecast_results_AR <- map_dfr(
+  seq_len(nrow(forecast_data)),
+  function(i) {
+
+    current_test <- forecast_data[i, ]
+    forecast_date <- current_test$qdate
+
+    # Historical observations only
+    estimation_data <- DFM_dataset %>%
+      filter(qdate < forecast_date) %>%
+      drop_na(GDP_growth, GDP_lag1)
+
+    # Check sufficient observations
+    if (nrow(estimation_data) < 10) {
+      stop("Insufficient observations for AR estimation.")
+    }
+
+    # Historical average benchmark
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Forecast
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test)
+    )
+  }
+)
+```
+
+```{r}
+# Forecast accuracy
+accuracy_AR <- forecast_results_AR %>%
+  pivot_longer(
+    cols = c(Naive, AR1),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2, na.rm = TRUE)),
+    MAE = mean(abs(Actual - Predicted), na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+```
+
+
+```{r}
+#| label: tbl-bench
+#| tbl-cap: "Out-of-Sample Forecast Accuracy for Benchmark Models" 
+accuracy_AR %>%
+  mutate(
+    Model = recode(
+      Model,
+      "Naive" = "Historical Mean",
+      "AR1" = "AR(1)"
+    )
+  ) %>%
+  gt()%>%
+  cols_label(
+    Model = "Model",
+    RMSE = "RMSE",
+    MAE = "MAE"
+  ) %>%
+  fmt_number(
+    columns = c(RMSE, MAE),
+    decimals = 3
+  )
+```
+
+The forecast accuracy results in  @tbl-bench indicate that the historical mean benchmark outperforms the AR(1) model over the out-of-sample forecasting period. The historical mean achieves an RMSE of 6.195 and an MAE of 2.517, compared with 7.253 and 2.729, respectively, for the AR(1) model.
+
+This suggests that incorporating the previous quarter's GDP growth rate does not improve forecasting accuracy relative to simply using the historical average. In particular, the AR(1) model produces larger forecasting errors under both evaluation measures. The difference is more pronounced for RMSE, indicating that the AR(1) model may also produce relatively larger forecast errors in certain quarters.
+
+These results provide an initial benchmark for evaluating whether incorporating broader macroeconomic information through PCA can improve GDP growth forecasts. The factor-augmented models will be compared against both specifications to determine whether the additional information captured by the principal components provides meaningful improvements in out-of-sample forecasting performance.
+
+```{r}
+# Define number of factors
+n_factors <- 9
+
+# Define initial PCA estimation period
+pca_cutoff <- as.Date("2010-12-01")
+
+# Extract monthly training data
+X_train <- FRED_MD_PCA %>%
+  filter(sasdate <= pca_cutoff) %>%
+  select(-sasdate) %>%
+  as.matrix()
+
+# Check for missing values
+stopifnot(!anyNA(X_train))
+
+# Remove variables with zero or invalid standard deviations
+variable_sds <- apply(X_train, 2, sd)
+
+valid_variables <- is.finite(variable_sds) &
+  variable_sds > 0
+
+X_train <- X_train[, valid_variables, drop = FALSE]
+
+# Calculate training means and standard deviations
+pca_means <- colMeans(X_train)
+pca_sds <- apply(X_train, 2, sd)
+
+# Standardise training data
+X_train_scaled <- scale(
+  X_train,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Estimate fixed PCA
+pca_fixed <- prcomp(
+  X_train_scaled,
+  center = FALSE,
+  scale. = FALSE
+)
+
+# Check that nine factors are available
+stopifnot(ncol(pca_fixed$rotation) >= n_factors)
+
+# Calculate variance explained
+variance_fixed <- pca_fixed$sdev^2 /
+  sum(pca_fixed$sdev^2)
+
+cumulative_variance <- cumsum(variance_fixed)
+```
+
+
+```{r}
+# Extract all monthly observations
+X_all <- FRED_MD_PCA %>%
+  select(all_of(colnames(X_train))) %>%
+  as.matrix()
+
+# Check for missing values
+stopifnot(!anyNA(X_all))
+
+# Standardise using training sample parameters
+X_all_scaled <- scale(
+  X_all,
+  center = pca_means,
+  scale = pca_sds
+)
+
+# Project observations onto fixed PCA loadings
+fixed_scores <- X_all_scaled %*%
+  pca_fixed$rotation[, 1:n_factors, drop = FALSE]
+
+# Create monthly factor dataset
+factors_monthly_fixed <- bind_cols(
+  FRED_MD_PCA %>% select(sasdate),
+  as.data.frame(fixed_scores)
+)
+
+names(factors_monthly_fixed)[-1] <-
+  paste0("PC", 1:n_factors)
+```
+
+
+```{r}
+factors_quarterly_fixed <- factors_monthly_fixed %>%
+  mutate(
+    qdate = floor_date(sasdate, unit = "quarter")
+  ) %>%
+  group_by(qdate) %>%
+  summarise(
+    across(
+      starts_with("PC"),
+      ~ mean(.x)
+    ),
+    .groups = "drop"
+  )
+```
+
+```{r}
+# Prepare quarterly forecasting dataset
+DFM_fixed <- DFM_dataset %>%
+  arrange(qdate) %>%
+  select(qdate, GDP_growth) %>%
+  mutate(
+    GDP_lag1 = lag(GDP_growth)
+  ) %>%
+  inner_join(
+    factors_quarterly_fixed,
+    by = "qdate"
+  ) %>%
+  arrange(qdate) %>%
+  mutate(
+    across(
+      starts_with("PC"),
+      ~ lag(.x),
+      .names = "{.col}_lag1"
+    )
+  )
+```
+
+```{r}
+# Define forecasting period
+forecast_data <- DFM_fixed %>%
+  filter(qdate >= as.Date("2011-01-01"))
+
+# Expanding-window forecasts
+forecast_results_fixed <- map_dfr(
+  seq_len(nrow(forecast_data)),
+  function(i) {
+
+    current_test <- forecast_data[i, ]
+    forecast_date <- current_test$qdate
+
+    # Historical observations only
+    estimation_data <- DFM_fixed %>%
+      filter(qdate < forecast_date) %>%
+      drop_na()
+
+    # Check sufficient observations
+    if (nrow(estimation_data) <= 11) {
+      stop("Insufficient observations for fixed PCA regression.")
+    }
+
+    # Historical average
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Fixed PCA with nine factors
+    model_factor <- lm(
+      GDP_growth ~ GDP_lag1 +
+        PC1_lag1 + PC2_lag1 + PC3_lag1 +
+        PC4_lag1 + PC5_lag1 + PC6_lag1 +
+        PC7_lag1 + PC8_lag1 + PC9_lag1,
+      data = estimation_data
+    )
+
+    # Check regression rank
+    if (model_factor$rank < 11) {
+      stop("Rank-deficient fixed PCA regression.")
+    }
+
+    # Generate forecasts
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test),
+      PCA_Factor = predict(model_factor, current_test)
+    )
+  }
+)
+```
+
+
+```{r}
+accuracy_fixed <- forecast_results_fixed %>%
+  pivot_longer(
+    cols = c(Naive, AR1, PCA_Factor),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+```
+
+```{r}
+#| label: tbl-fixed-pca-accuracy
+#| tbl-cap: "Out-of-sample forecast accuracy of the fixed PCA and benchmark models."
+
+accuracy_fixed %>%
+  mutate(
+    Model = recode(
+      Model,
+      "Naive" = "Historical Mean",
+      "AR1" = "AR(1)",
+      "PCA_Factor" = "Fixed PCA"
+    )
+  ) %>%
+  gt() %>%
+  cols_label(
+    Model = "Model",
+    RMSE = "RMSE",
+    MAE = "MAE"
+  ) %>%
+  fmt_number(
+    columns = c(RMSE, MAE),
+    decimals = 3
+  )
+```
+
+The forecast accuracy results in @tbl-fixed-pca-accuracy indicate that the fixed PCA factor-augmented model outperforms both univariate benchmark models. The fixed PCA model achieves an RMSE of 5.272 and an MAE of 2.492, compared with 6.195 and 2.517 for the historical mean, and 7.253 and 2.729 for the AR(1) model.
+
+In terms of RMSE, the fixed PCA model produces a substantial improvement over both benchmarks, suggesting that incorporating information from the broader set of macroeconomic indicators helps reduce larger forecasting errors. The improvement in MAE is more modest, particularly relative to the historical mean, although the fixed PCA model still achieves the lowest value.
+
+These results suggest that the principal components capture additional predictive information about future GDP growth that is not fully reflected in its own historical values. Furthermore, the fact that the fixed PCA model outperforms the AR(1) benchmark indicates that incorporating broader macroeconomic information can improve forecasting performance relative to relying exclusively on previous-quarter GDP growth.
+
+Overall, the results provide initial evidence that dimensionality reduction through PCA can improve GDP growth forecasting accuracy. However, whether allowing the factor structure to evolve over time provides further improvements remains to be examined using the recursive PCA specification.
+
+```{r}
+forecast_plot_data <- forecast_results_fixed %>%
+  select(qdate, Actual, Naive, AR1, PCA_Factor) %>%
+  pivot_longer(
+    cols = c(Actual, Naive, AR1, PCA_Factor),
+    names_to = "Series",
+    values_to = "GDP_growth"
+  )
+
+forecast_graph <- ggplot(
+  forecast_plot_data,
+  aes(x = qdate, y = GDP_growth, colour = Series)
+) +
+  geom_line(linewidth = 0.7) +
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "Naive" = "grey60",
+      "AR1" = "firebrick",
+      "PCA_Factor" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Fixed PCA: Actual vs Predicted GDP Growth",
+    subtitle = "Expanding-window out-of-sample forecasts",
+    x = "Quarter",
+    y = "GDP Growth (%)",
+    colour = "Series"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+
+forecast_graph
+```
+
+
+```{r}
+# Monthly macroeconomic indicators
+X_monthly <- FRED_MD_PCA %>%
+  arrange(sasdate)
+
+# Quarterly GDP growth
+gdp_quarterly <- DFM_dataset %>%
+  arrange(qdate) %>%
+  select(qdate, GDP_growth) %>%
+  mutate(
+    GDP_lag1 = lag(GDP_growth)
+  )
+
+# Define number of factors
+n_factors <- 9
+
+# Initial PCA estimation period
+pca_cutoff <- as.Date("2010-12-01")
+```
+
+```{r}
+# Recursive PCA function
+recursive_pca <- function(data, forecast_date, n_factors = 9) {
+
+  # End of previous quarter
+  quarter_end <- forecast_date - days(1)
+
+  # Monthly observations available before forecast quarter
+  X_available_data <- data %>%
+    filter(sasdate <= quarter_end)
+
+  # Extract monthly observations
+  X_available <- X_available_data %>%
+    select(-sasdate) %>%
+    as.matrix()
+
+  # Check for missing values
+  stopifnot(!anyNA(X_available))
+
+  # Remove variables with zero or invalid standard deviations
+  variable_sds <- apply(X_available, 2, sd)
+
+  valid_variables <- is.finite(variable_sds) &
+    variable_sds > 0
+
+  X_available <- X_available[
+    ,
+    valid_variables,
+    drop = FALSE
+  ]
+
+  # Check sufficient observations and variables
+  if (
+    nrow(X_available) <= n_factors ||
+    ncol(X_available) < n_factors
+  ) {
+    stop("Insufficient observations or variables for PCA.")
+  }
+
+  # Recalculate means and standard deviations
+  pca_means <- colMeans(X_available)
+  pca_sds <- apply(X_available, 2, sd)
+
+  # Standardise monthly data
+  X_scaled <- scale(
+    X_available,
+    center = pca_means,
+    scale = pca_sds
+  )
+
+  # Re-estimate PCA
+  pca_recursive <- prcomp(
+    X_scaled,
+    center = FALSE,
+    scale. = FALSE
+  )
+
+  # Extract first nine factor scores
+  scores <- as.data.frame(
+    pca_recursive$x[
+      ,
+      1:n_factors,
+      drop = FALSE
+    ]
+  )
+
+  # Create monthly factor dataset
+  factors_monthly <- bind_cols(
+    X_available_data %>% select(sasdate),
+    scores
+  )
+
+  names(factors_monthly)[-1] <-
+    paste0("PC", 1:n_factors)
+
+  # Aggregate monthly factors to quarterly frequency
+  factors_quarterly <- factors_monthly %>%
+    mutate(
+      qdate = floor_date(sasdate, unit = "quarter")
+    ) %>%
+    group_by(qdate) %>%
+    summarise(
+      across(
+        starts_with("PC"),
+        ~ mean(.x)
+      ),
+      .groups = "drop"
+    )
+
+  return(factors_quarterly)
+}
+```
+
+```{r}
+# Define forecasting dates
+forecast_dates <- gdp_quarterly %>%
+  filter(qdate >= as.Date("2011-01-01")) %>%
+  pull(qdate)
+```
+
+```{r}
+# Recursive PCA expanding-window forecasts
+
+forecast_results_recursive <- map_dfr(
+  forecast_dates,
+  function(forecast_date) {
+
+    # Step 1: Re-estimate PCA using available monthly data
+    factors_quarterly <- recursive_pca(
+      data = X_monthly,
+      forecast_date = forecast_date,
+      n_factors = 9
+    )
+
+    # Step 2: Shift factors forward one quarter
+    # Previous-quarter factors predict current-quarter GDP
+
+    factors_forecast <- factors_quarterly %>%
+      mutate(
+        qdate = qdate %m+% months(3)
+      ) %>%
+      rename_with(
+        ~ paste0(.x, "_lag1"),
+        starts_with("PC")
+      )
+
+    # Step 3: Combine factors with quarterly GDP
+    DFM_recursive <- gdp_quarterly %>%
+      left_join(
+        factors_forecast,
+        by = "qdate"
+      ) %>%
+      arrange(qdate)
+
+    # Step 4: Historical estimation sample only
+    estimation_data <- DFM_recursive %>%
+      filter(qdate < forecast_date) %>%
+      drop_na()
+
+    # Step 5: Current forecast observation
+    current_test <- DFM_recursive %>%
+      filter(qdate == forecast_date) %>%
+      drop_na()
+
+    # Check sufficient observations
+    if (
+      nrow(estimation_data) <= 11 ||
+      nrow(current_test) != 1
+    ) {
+      stop(
+        paste(
+          "Insufficient observations for forecast:",
+          forecast_date
+        )
+      )
+    }
+
+    # Step 6: Historical average
+    model_naive <- lm(
+      GDP_growth ~ 1,
+      data = estimation_data
+    )
+
+    # Step 7: AR(1)
+    model_AR1 <- lm(
+      GDP_growth ~ GDP_lag1,
+      data = estimation_data
+    )
+
+    # Step 8: Recursive PCA with nine factors
+    model_factor <- lm(
+      GDP_growth ~ GDP_lag1 +
+        PC1_lag1 + PC2_lag1 + PC3_lag1 +
+        PC4_lag1 + PC5_lag1 + PC6_lag1 +
+        PC7_lag1 + PC8_lag1 + PC9_lag1,
+      data = estimation_data
+    )
+
+    # Check regression rank
+    if (model_factor$rank < 11) {
+      stop(
+        paste(
+          "Rank-deficient recursive PCA regression:",
+          forecast_date
+        )
+      )
+    }
+
+    # Step 9: Generate forecasts
+    tibble(
+      qdate = forecast_date,
+      Actual = current_test$GDP_growth,
+      Naive = predict(model_naive, current_test),
+      AR1 = predict(model_AR1, current_test),
+      PCA_Factor = predict(model_factor, current_test)
+    )
+  }
+)
+
+# Display forecasts
+#head(forecast_results_recursive)
+```
+
+```{r}
+accuracy_recursive <- forecast_results_recursive %>%
+  pivot_longer(
+    cols = c(Naive, AR1, PCA_Factor),
+    names_to = "Model",
+    values_to = "Predicted"
+  ) %>%
+  group_by(Model) %>%
+  summarise(
+    RMSE = sqrt(mean((Actual - Predicted)^2)),
+    MAE = mean(abs(Actual - Predicted)),
+    .groups = "drop"
+  ) %>%
+  arrange(RMSE)
+
+```
+
+```{r}
+#| label: tbl-recursive-pca-accuracy
+#| tbl-cap: "Out-of-sample forecast accuracy of the recursive PCA and benchmark models."
+
+accuracy_recursive %>%
+  mutate(
+    Model = recode(
+      Model,
+      "Naive" = "Historical Mean",
+      "AR1" = "AR(1)",
+      "PCA_Factor" = "Recursive PCA"
+    )
+  ) %>%
+  gt() %>%
+  cols_label(
+    Model = "Model",
+    RMSE = "RMSE",
+    MAE = "MAE"
+  ) %>%
+  fmt_number(
+    columns = c(RMSE, MAE),
+    decimals = 3
+  )
+```
+
+The forecast accuracy results in @tbl-recursive-pca-accuracy indicate that the recursive PCA model outperforms both univariate benchmark models in terms of RMSE. The recursive PCA model achieves an RMSE of 5.458, compared with 6.195 for the historical mean and 7.253 for the AR(1) model. However, its MAE of 2.622 is slightly higher than the historical mean's 2.517, although it remains below the AR(1) model's 2.729.
+
+Comparing the recursive and fixed PCA specifications also provides insight into whether allowing the estimated factor structure to evolve over time improves forecasting performance. Although recursive PCA outperforms both univariate benchmarks in terms of RMSE, it performs slightly worse than fixed PCA under both evaluation measures. This suggests that maintaining a consistent factor structure may provide more stable and accurate forecasts than continually re-estimating the principal components.
+
+Overall, the results provide evidence that incorporating macroeconomic information through PCA can improve GDP growth forecasts. However, allowing the factor structure to evolve over time does not appear to provide additional forecasting benefits relative to the fixed PCA specification.
+
+```{r}
+#| label: fig-forecast-comparison
+#| fig-cap: "Actual GDP growth and out-of-sample forecasts from the historical mean, AR(1), fixed PCA, and recursive PCA models."
+# Combine fixed and recursive PCA forecasts
+forecast_comparison <- forecast_results_recursive %>%
+  select(qdate, Actual, Naive, AR1) %>%
+  left_join(
+    forecast_results_fixed %>%
+      select(qdate, PCA_Factor),
+    by = "qdate"
+  ) %>%
+  left_join(
+    forecast_results_recursive %>%
+      select(qdate, PCA_Factor) %>%
+      rename(Recursive_PCA = PCA_Factor),
+    by = "qdate"
+  ) %>%
+  rename(Fixed_PCA = PCA_Factor)
+
+# Reshape data for plotting
+forecast_comparison_long <- forecast_comparison %>%
+  pivot_longer(
+    cols = -qdate,
+    names_to = "Series",
+    values_to = "GDP_growth"
+  ) %>%
+  mutate(
+    Series = recode(
+      Series,
+      "Naive" = "Historical Mean",
+      "AR1" = "AR(1)",
+      "Fixed_PCA" = "Fixed PCA",
+      "Recursive_PCA" = "Recursive PCA"
+    )
+  )
+
+# Plot forecasts
+ggplot(
+  forecast_comparison_long,
+  aes(
+    x = qdate,
+    y = GDP_growth,
+    colour = Series
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  scale_colour_manual(
+    values = c(
+      "Actual" = "black",
+      "Historical Mean" = "grey60",
+      "AR(1)" = "firebrick",
+      "Fixed PCA" = "steelblue",
+      "Recursive PCA" = "darkgreen"
+    )
+  ) +
+  labs(
+    x = "Quarter",
+    y = "Annualized GDP Growth (%)",
+    colour = "Model"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    plot.title = element_text(face = "bold")
+  )
+```
+
+
+
+
+# Discussion 
+
+The results suggest that incorporating information from a broader set of macroeconomic indicators through principal component analysis improves GDP growth forecasting performance relative to univariate benchmarks. The fixed PCA model achieves the lowest forecast errors, with an RMSE of 5.272 and an MAE of 2.492, outperforming both the historical mean and AR(1) models. The recursive PCA model also achieves a lower RMSE than both benchmarks, although its MAE is slightly higher than that of the historical mean. These findings indicate that extracting common movements across macroeconomic indicators provides additional predictive information beyond historical GDP growth alone.
+
+An important consideration when interpreting these results is the impact of the COVID-19 pandemic. The pandemic generated unusually large movements across macroeconomic indicators and GDP growth, which may have influenced both the estimated principal components and overall forecasting accuracy. Since PCA identifies components that explain the greatest proportion of variation in the dataset, extreme observations may have a disproportionate influence on the estimated factor structure, particularly under recursive PCA. Furthermore, the large fluctuations in GDP during this period may contribute to unusually high forecasting errors. A potential extension would be to conduct a robustness exercise excluding the pandemic period to investigate whether the relative performance of the forecasting models changes. However, removing these observations from the main analysis may reduce the ability to evaluate model performance during significant economic shocks.
+
+There are also several limitations to this study. First, the forecasting exercise is pseudo-out-of-sample rather than a genuine real-time forecasting exercise, as the dataset uses currently available historical observations rather than archived real-time data vintages. Consequently, historical data revisions may differ from the information available to forecasters at the time. Additionally, the nine retained principal components explain approximately 50.6% of the variation in the initial estimation sample, meaning some potentially useful information may not be captured. Future research could investigate alternative methods of selecting the number of factors, incorporate methods that account for structural changes and extreme observations. Overall, the findings suggest that PCA can improve GDP growth forecasts, although the choice between fixed and recursive factor estimation remains important.
 
 # References
